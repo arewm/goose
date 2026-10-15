@@ -256,6 +256,18 @@ pub struct DeclarativeProviderConfig {
     /// Enables Z.AI's `clear_thinking` field, which Anthropic does not support.
     #[serde(default)]
     pub emit_clear_thinking: bool,
+    /// Extra API dialects this gateway also serves, with `engine` as the
+    /// default dialect. When additional engines are declared, the provider
+    /// registers as a composite that discovers models on every engine and
+    /// routes each request to an engine that serves the requested model.
+    #[serde(default)]
+    pub engines: Option<Vec<ProviderEngine>>,
+    /// Additional names this provider registers under so sessions persisted
+    /// with a previous provider name keep resuming after a config merges two
+    /// entries into one. Aliases resolve through the registry but are never
+    /// offered for selection.
+    #[serde(default)]
+    pub also_registers_as: Option<Vec<String>>,
     #[serde(default)]
     pub reasoning_format: oi_kit_provider_types::base::ReasoningFormat,
     #[serde(default)]
@@ -508,6 +520,8 @@ pub fn catalog_provider_config(provider_id: &str) -> Option<DeclarativeProviderC
         reasoning_format: Default::default(),
         featured: false,
         setup: None,
+        engines: None,
+        also_registers_as: None,
     })
 }
 
@@ -613,6 +627,43 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ollama.engine, ProviderEngine::Ollama);
+    }
+
+    #[test]
+    fn gateway_configs_parse_extra_engines_and_resume_aliases() {
+        let config: DeclarativeProviderConfig = serde_json::from_value(json!({
+            "name": "enmaas",
+            "engine": "anthropic",
+            "engines": ["openai"],
+            "also_registers_as": ["enmaas-anthropic", "enmaas-openai"],
+            "display_name": "EnMaaS",
+            "base_url": "https://gateway.example",
+            "models": [model_json()]
+        }))
+        .unwrap();
+
+        assert_eq!(config.engine, ProviderEngine::Anthropic);
+        assert_eq!(
+            config.engines.as_deref(),
+            Some(&[ProviderEngine::OpenAI][..])
+        );
+        assert_eq!(
+            config.also_registers_as.as_deref(),
+            Some(&["enmaas-anthropic".to_string(), "enmaas-openai".to_string()][..])
+        );
+
+        // Backward compatibility: plain single-engine configs keep parsing
+        // with both new fields absent.
+        let plain: DeclarativeProviderConfig = serde_json::from_value(json!({
+            "name": "plain",
+            "engine": "openai",
+            "display_name": "Plain",
+            "base_url": "http://localhost:1234",
+            "models": [model_json()]
+        }))
+        .unwrap();
+        assert_eq!(plain.engines, None);
+        assert_eq!(plain.also_registers_as, None);
     }
 
     #[test]

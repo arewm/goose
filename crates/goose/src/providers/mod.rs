@@ -43,6 +43,7 @@ pub mod githubcopilot;
 pub mod google {
     pub use oi_kit_providers::google::*;
 }
+pub mod gateway;
 pub mod gondola;
 pub mod google_def;
 pub mod http_status {

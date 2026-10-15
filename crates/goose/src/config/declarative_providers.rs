@@ -242,6 +242,8 @@ pub fn create_custom_provider(
         reasoning_format: Default::default(),
         featured: false,
         setup: None,
+        engines: None,
+        also_registers_as: None,
     };
 
     persist_custom_provider(&provider_config)?;
@@ -366,6 +368,8 @@ pub fn update_custom_provider(params: UpdateCustomProviderParams) -> Result<()> 
             reasoning_format: existing_config.reasoning_format,
             featured: existing_config.featured,
             setup: existing_config.setup,
+            engines: existing_config.engines,
+            also_registers_as: existing_config.also_registers_as,
         };
 
         persist_custom_provider(&updated_config)?;
@@ -419,6 +423,31 @@ pub fn load_provider(id: &str) -> Result<LoadedProvider> {
         });
     }
 
+    // Resume aliases resolve to their parent config: sessions persisted under
+    // a pre-merge name keep the parent's catalog identity and model metadata.
+    for source in [
+        fixed_provider_configs()?,
+        load_custom_providers(&custom_providers_dir())?,
+    ] {
+        for parent in source {
+            if parent
+                .also_registers_as
+                .iter()
+                .flatten()
+                .any(|alias| alias == id)
+            {
+                let config = DeclarativeProviderConfig {
+                    name: id.to_string(),
+                    ..parent
+                };
+                return Ok(LoadedProvider {
+                    config,
+                    is_editable: false,
+                });
+            }
+        }
+    }
+
     Err(anyhow::anyhow!("Provider not found: {}", id))
 }
 
@@ -428,15 +457,60 @@ pub fn register_declarative_providers(
     let dir = custom_providers_dir();
     let custom_providers = load_custom_providers(&dir)?;
     let fixed_providers = fixed_provider_configs()?;
+
+    // Resume aliases register after every real provider (custom entries are
+    // evicted on refresh, so stale aliases never linger), and each alias
+    // skips names some real provider already owns.
+    let mut aliases: Vec<(String, DeclarativeProviderConfig, ProviderType)> = Vec::new();
     for config in fixed_providers {
+        collect_resume_aliases(&mut aliases, &config, ProviderType::Declarative);
         register_declarative_provider(registry, config, ProviderType::Declarative);
     }
 
     for config in custom_providers {
+        collect_resume_aliases(&mut aliases, &config, ProviderType::Custom);
         register_declarative_provider(registry, config, ProviderType::Custom);
     }
 
+    for (alias, config, provider_type) in aliases {
+        register_resume_alias(registry, alias, config, provider_type);
+    }
+
     Ok(())
+}
+
+fn collect_resume_aliases(
+    aliases: &mut Vec<(String, DeclarativeProviderConfig, ProviderType)>,
+    config: &DeclarativeProviderConfig,
+    provider_type: ProviderType,
+) {
+    for alias in config.also_registers_as.iter().flatten() {
+        aliases.push((alias.clone(), config.clone(), provider_type));
+    }
+}
+
+fn register_resume_alias(
+    registry: &mut crate::providers::provider_registry::ProviderRegistry,
+    alias: String,
+    mut config: DeclarativeProviderConfig,
+    provider_type: ProviderType,
+) {
+    if registry.entries.contains_key(&alias) {
+        tracing::warn!(
+            alias = %alias,
+            "skipping resume alias because another provider already uses that name",
+        );
+        return;
+    }
+    tracing::info!(alias = %alias, "registering resume alias");
+    config.also_registers_as = None;
+    config.name = alias.clone();
+    register_declarative_provider(registry, config, provider_type);
+    registry
+        .entries
+        .get_mut(&alias)
+        .expect("alias just registered")
+        .hide_from_selection();
 }
 
 /// Resolve `${VAR}` placeholders in the config's `base_url` and apply
@@ -469,13 +543,17 @@ fn resolve_config(config: &mut DeclarativeProviderConfig) -> Result<()> {
 
 pub fn register_declarative_provider(
     registry: &mut crate::providers::provider_registry::ProviderRegistry,
-    config: DeclarativeProviderConfig,
+    mut config: DeclarativeProviderConfig,
     provider_type: ProviderType,
 ) {
-    // Each closure needs its own owned copy of config because closures are
-    // moved into the registry and may be invoked much later than registration.
-    // Env var expansion happens lazily inside resolve_base_url so that values
-    // configured through the UI after startup are picked up.
+    normalize_declared_engines(&mut config);
+    if serves_additional_engines(&config) {
+        register_gateway_provider(registry, config, provider_type);
+        return;
+    } // Each closure needs its own owned copy of config because closures are
+      // moved into the registry and may be invoked much later than registration.
+      // Env var expansion happens lazily inside resolve_base_url so that values
+      // configured through the UI after startup are picked up.
     match config.engine {
         ProviderEngine::OpenAI => {
             let captured = config.clone();
@@ -630,6 +708,83 @@ pub fn register_catalog_provider(
     }
 }
 
+/// Drop dialects the composite gateway cannot construct, warning once per
+/// provider name, so unsupported entries degrade to plain single-engine
+/// registration instead of failing at model instantiation time.
+fn normalize_declared_engines(config: &mut DeclarativeProviderConfig) {
+    let Some(engines) = config.engines.take() else {
+        return;
+    };
+    let (supported, unsupported): (Vec<_>, Vec<_>) = engines
+        .into_iter()
+        .partition(|engine| matches!(engine, ProviderEngine::OpenAI | ProviderEngine::Anthropic));
+    if !unsupported.is_empty() {
+        tracing::warn!(
+            provider = %config.name,
+            ?unsupported,
+            "dropping gateway dialects the composite provider cannot serve"
+        );
+    }
+    config.engines = (!supported.is_empty()).then_some(supported);
+}
+
+fn serves_additional_engines(config: &DeclarativeProviderConfig) -> bool {
+    config
+        .engines
+        .as_ref()
+        .is_some_and(|engines| engines.iter().any(|engine| *engine != config.engine))
+}
+
+fn register_gateway_provider(
+    registry: &mut crate::providers::provider_registry::ProviderRegistry,
+    config: DeclarativeProviderConfig,
+    provider_type: ProviderType,
+) {
+    let captured = config.clone();
+    let identity_config = config.clone();
+    let supports_inventory_refresh = config.dynamic_models.unwrap_or(false);
+    match config.engine {
+        ProviderEngine::Anthropic => {
+            registry.register_with_name::<crate::providers::gateway::GatewayAnthropicDef, _, _>(
+                &config,
+                provider_type,
+                supports_inventory_refresh,
+                move |tls_config| {
+                    let mut cfg = captured.clone();
+                    resolve_config(&mut cfg)?;
+                    crate::providers::gateway::GatewayProvider::build(cfg, tls_config)
+                },
+                move || {
+                    let mut cfg = identity_config.clone();
+                    resolve_config(&mut cfg)?;
+                    declarative_inventory_identity(&cfg)
+                },
+            );
+        }
+        ProviderEngine::OpenAI => {
+            registry.register_with_name::<crate::providers::gateway::GatewayOpenAiDef, _, _>(
+                &config,
+                provider_type,
+                supports_inventory_refresh,
+                move |tls_config| {
+                    let mut cfg = captured.clone();
+                    resolve_config(&mut cfg)?;
+                    crate::providers::gateway::GatewayProvider::build(cfg, tls_config)
+                },
+                move || {
+                    let mut cfg = identity_config.clone();
+                    resolve_config(&mut cfg)?;
+                    declarative_inventory_identity(&cfg)
+                },
+            );
+        }
+        ProviderEngine::Ollama => tracing::warn!(
+            provider = %config.name,
+            "composite gateways do not support the ollama dialect; registering nothing",
+        ),
+    }
+}
+
 fn huggingface_declarative_inventory_configured(config: &DeclarativeProviderConfig) -> bool {
     huggingface_declarative_inventory_configured_from_sources(
         config,
@@ -704,6 +859,8 @@ mod tests {
             reasoning_format: Default::default(),
             featured: false,
             setup: None,
+            engines: None,
+            also_registers_as: None,
         }
     }
 
@@ -1377,5 +1534,91 @@ mod tests {
 
         let result = expand_env_vars("${TEST_EXPAND_OVERRIDE}/path", &env_vars).unwrap();
         assert_eq!(result, "https://from-env.com/path");
+    }
+
+    fn gateway_config(name: &str, extra_engines: bool) -> DeclarativeProviderConfig {
+        let mut config = test_huggingface_config();
+        config.name = name.to_string();
+        config.engine = ProviderEngine::Anthropic;
+        if extra_engines {
+            config.engines = Some(vec![ProviderEngine::OpenAI]);
+        }
+        config
+    }
+
+    #[test]
+    fn gateway_configs_register_under_name_and_resume_aliases() {
+        let mut registry = crate::providers::provider_registry::ProviderRegistry::new(None);
+        let mut config = gateway_config("enmaas", true);
+        config.also_registers_as = Some(vec![
+            "enmaas-anthropic".to_string(),
+            "enmaas-openai".to_string(),
+        ]);
+
+        let mut aliases = Vec::new();
+        collect_resume_aliases(&mut aliases, &config, ProviderType::Custom);
+        assert_eq!(aliases.len(), 2);
+
+        register_declarative_provider(&mut registry, config, ProviderType::Custom);
+        for (alias, config, provider_type) in aliases {
+            register_resume_alias(&mut registry, alias, config, provider_type);
+        }
+
+        for name in ["enmaas", "enmaas-anthropic", "enmaas-openai"] {
+            assert!(
+                registry.entries.contains_key(name),
+                "'{name}' must resolve through the registry"
+            );
+        }
+
+        // Aliases resolve for resume but never appear in selection surfaces.
+        let listed = registry.all_metadata_with_types();
+        assert_eq!(listed.len(), 1, "aliases must be hidden from selection");
+        assert_eq!(listed[0].0.name, "enmaas");
+
+        // Refresh evicts the custom provider together with its aliases so a
+        // reload re-registers them from the current files.
+        registry.remove_custom_providers();
+        for name in ["enmaas", "enmaas-anthropic", "enmaas-openai"] {
+            assert!(
+                !registry.entries.contains_key(name),
+                "'{name}' must be evicted on refresh"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_aliases_skip_names_already_taken() {
+        let mut registry = crate::providers::provider_registry::ProviderRegistry::new(None);
+        register_declarative_provider(
+            &mut registry,
+            gateway_config("openai-clash", true),
+            ProviderType::Custom,
+        );
+
+        let mut config = gateway_config("real-name", true);
+        config.also_registers_as = Some(vec!["openai-clash".to_string()]);
+
+        let mut aliases = Vec::new();
+        collect_resume_aliases(&mut aliases, &config, ProviderType::Custom);
+        register_declarative_provider(&mut registry, config, ProviderType::Custom);
+        for (alias, config, provider_type) in aliases {
+            register_resume_alias(&mut registry, alias, config, provider_type);
+        }
+
+        // The alias must not have overwritten the real provider's entry.
+        let entry = registry.entries.get("openai-clash").unwrap();
+        assert_eq!(entry.metadata().name, "openai-clash");
+    }
+
+    #[test]
+    fn single_engine_configs_register_through_the_plain_path() {
+        let mut registry = crate::providers::provider_registry::ProviderRegistry::new(None);
+        register_declarative_provider(
+            &mut registry,
+            gateway_config("plain-anthropic", false),
+            ProviderType::Custom,
+        );
+        assert!(registry.entries.contains_key("plain-anthropic"));
     }
 }

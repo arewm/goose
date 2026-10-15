@@ -497,6 +497,8 @@ mod tests {
             reasoning_format: Default::default(),
             featured: false,
             setup: None,
+            engines: None,
+            also_registers_as: None,
         }
     }
 

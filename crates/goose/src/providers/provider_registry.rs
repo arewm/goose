@@ -1,5 +1,8 @@
 use super::api_client::TlsConfig;
-use super::base::{ConfigKey, ModelInfo, Provider, ProviderDef, ProviderMetadata, ProviderType};
+use super::base::{
+    find_declared_model, ConfigKey, ModelInfo, Provider, ProviderDef, ProviderMetadata,
+    ProviderType,
+};
 use super::inventory::{InventoryIdentityInput, InventoryRegistration, InventoryResolvers};
 use crate::config::{DeclarativeProviderConfig, ExtensionConfig};
 use anyhow::Result;
@@ -36,11 +39,18 @@ pub struct ProviderEntry {
     toolshim: bool,
     session_bound: bool,
     runs_own_tool_loop: bool,
+    hidden: bool,
 }
 
 impl ProviderEntry {
     pub fn metadata(&self) -> &ProviderMetadata {
         &self.metadata
+    }
+
+    /// Resume aliases resolve like real providers but never appear in
+    /// selection surfaces.
+    pub(crate) fn hide_from_selection(&mut self) {
+        self.hidden = true;
     }
 
     pub fn provider_type(&self) -> ProviderType {
@@ -82,6 +92,14 @@ impl ProviderEntry {
         // Canonical detection may already have populated supports_vision earlier
         // in materialization, so declared metadata has to overwrite it here.
         model = model.with_declared_vision_support(&self.metadata.known_models);
+        // A declared alias inherits the canonical limits (output tokens,
+        // reasoning, vision) of the model it resolves to; the alias name
+        // itself is not in the canonical registry.
+        if let Some(resolved_model) = find_declared_model(&self.metadata.known_models, &model.model_name)
+            .and_then(|declared| declared.resolved_model.clone())
+        {
+            model = model.with_alias_canonical_limits(&self.metadata.name, &resolved_model);
+        }
         crate::model_config::materialize_catalog_model_config(
             &self.metadata.name,
             &self.catalog_provider_id,
@@ -182,6 +200,7 @@ impl ProviderRegistry {
                 toolshim: false,
                 session_bound: F::SESSION_BOUND,
                 runs_own_tool_loop: F::RUNS_OWN_TOOL_LOOP,
+                hidden: false,
             },
         );
     }
@@ -259,7 +278,7 @@ impl ProviderRegistry {
             .models
             .iter()
             .map(|m| ModelInfo {
-                resolved_model: None,
+                resolved_model: m.resolved_model.clone(),
                 supports_cache_control: Some(m.supports_cache_control.unwrap_or(false)),
                 ..m.clone()
             })
@@ -355,6 +374,7 @@ impl ProviderRegistry {
                 toolshim: config.toolshim,
                 session_bound: false,
                 runs_own_tool_loop: false,
+                hidden: false,
             },
         );
     }
@@ -389,6 +409,7 @@ impl ProviderRegistry {
     pub fn all_metadata_with_types(&self) -> Vec<(ProviderMetadata, ProviderType)> {
         self.entries
             .values()
+            .filter(|entry| !entry.hidden)
             .map(|e| (e.metadata.clone(), e.provider_type))
             .collect()
     }
@@ -400,8 +421,11 @@ impl ProviderRegistry {
         registry.entries.remove(name)
     }
 
+    /// Evict every directory-configured custom provider (and their resume
+    /// aliases) so a refresh re-registers them from the current files.
     pub fn remove_custom_providers(&mut self) {
-        self.entries.retain(|name, _| !name.starts_with("custom_"));
+        self.entries
+            .retain(|_, entry| entry.provider_type != ProviderType::Custom);
     }
 }
 
@@ -440,6 +464,8 @@ mod tests {
             reasoning_format: Default::default(),
             featured: false,
             setup: None,
+            engines: None,
+            also_registers_as: None,
         }
     }
 
@@ -642,5 +668,39 @@ mod tests {
         assert_eq!(vision.supports_vision, Some(true));
         assert_eq!(text.supports_vision, Some(false));
         assert_eq!(undeclared.supports_vision, None);
+    }
+
+    #[test]
+    fn declared_alias_inherits_resolved_model_limits() {
+        let mut registry = ProviderRegistry::new(None);
+        let mut config = test_config();
+        config.models = vec![ModelInfo {
+            resolved_model: Some("rits/zai-org/glm-5-3".to_string()),
+            ..ModelInfo::new("glm-5-3-low")
+        }];
+        registry.register_with_name::<OpenAiProviderDef, _, _>(
+            &config,
+            ProviderType::Custom,
+            false,
+            |_| unreachable!("constructor is not used by this test"),
+            || Ok(InventoryIdentityInput::new("custom_hf", "custom_hf")),
+        );
+        let entry = &registry.entries["custom_hf"];
+
+        let alias = entry
+            .normalize_model_config(ModelConfig::new("glm-5-3-low"))
+            .unwrap();
+
+        // The alias name is not in the canonical registry; it inherits the
+        // hosted model's output limit and reasoning support.
+        assert_eq!(alias.max_tokens, Some(131_072));
+        assert_eq!(alias.reasoning, Some(true));
+
+        // A model without a declared resolved_model keeps the old behavior.
+        let plain = entry
+            .normalize_model_config(ModelConfig::new("undeclared-model"))
+            .unwrap();
+        assert_eq!(plain.max_tokens, None);
+        assert_eq!(plain.reasoning, None);
     }
 }
