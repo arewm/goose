@@ -92,6 +92,12 @@ impl ProviderEntry {
         // Canonical detection may already have populated supports_vision earlier
         // in materialization, so declared metadata has to overwrite it here.
         model = model.with_declared_vision_support(&self.metadata.known_models);
+        if let Some(auto_compact_token_limit) =
+            find_declared_model(&self.metadata.known_models, &model.model_name)
+                .and_then(|m| m.auto_compact_token_limit)
+        {
+            model.auto_compact_token_limit = Some(auto_compact_token_limit);
+        }
         // A declared alias inherits the canonical limits (output tokens,
         // reasoning, vision) of the model it resolves to; the alias name
         // itself is not in the canonical registry.
