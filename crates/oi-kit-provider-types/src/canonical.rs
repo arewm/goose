@@ -175,8 +175,45 @@ fn should_clear_catalog_pricing(provider: &str) -> bool {
     matches!(provider, "ollama" | "llmman" | "local")
 }
 
+/// Resolve model metadata relative to the named provider. Gateway-republished
+/// ids the provider-relative paths cannot bridge return `None` here — by
+/// design: callers like the o-series name-pattern fallbacks, renamed-provider
+/// `catalog_provider_id` opt-ins, and colon-variant contracts treat `None`
+/// as meaningful. Capability-emission call sites that need metadata for such
+/// ids use [`maybe_get_gateway_canonical_model`] instead.
 pub fn maybe_get_canonical_model(provider: &str, model: &str) -> Option<CanonicalModel> {
     maybe_get_canonical_model_with_variant_fallback(provider, model).map(|(canonical, _)| canonical)
+}
+
+/// Context limit for a gateway-republished model id resolved without
+/// provider context: gateway prefixes, serving tags, and nested vendor paths
+/// are bridged against the bundled catalog. Used as the last catalog-based
+/// fallback after the provider-relative lookup misses.
+pub fn provider_agnostic_context_limit(model: &str) -> Option<usize> {
+    CanonicalModelRegistry::bundled()
+        .ok()?
+        .agnostic_context_limit(model)
+}
+
+/// Canonical metadata for a gateway-republished model id: the same lookup as
+/// [`maybe_get_canonical_model`], but ids the provider-relative paths cannot
+/// bridge (serving prefixes, quantization tags, nested vendor paths) still
+/// resolve through the same provider-agnostic normalization the context
+/// fallback uses. Capability emission (thinking modes, effort levels) uses
+/// this; consumers that treat an unresolvable id as meaningful (name-pattern
+/// fallbacks, renamed-provider opt-ins through `catalog_provider_id`, colon
+/// variants) must keep using `maybe_get_canonical_model`, whose resolution
+/// stays provider-relative. The winning row stands in for capabilities only,
+/// so its vendor's pricing is not reported as an estimate.
+pub fn maybe_get_gateway_canonical_model(provider: &str, model: &str) -> Option<CanonicalModel> {
+    if let Some((canonical, _)) = maybe_get_canonical_model_with_variant_fallback(provider, model) {
+        return Some(canonical);
+    }
+    let mut canonical = CanonicalModelRegistry::bundled()
+        .ok()?
+        .agnostic_model(model)?;
+    canonical.cost = Pricing::default();
+    Some(canonical)
 }
 
 /// Resolve model metadata and report whether an OpenRouter variant used its base row.
@@ -503,5 +540,39 @@ mod tests {
         assert!(models.iter().any(|model| model == "grok-3-mini"));
         assert!(models.iter().any(|model| model == "grok-4-0709"));
         assert!(models.iter().any(|model| model == "grok-code-fast-1"));
+    }
+
+    #[test]
+    fn gateway_republished_ids_resolve_capabilities() {
+        // Provider-relative inference already bridges most republisher paths
+        // (the GLM row below needs no provider-name knowledge). Ids whose
+        // serving shape blocks that inference (quantization tags, nested
+        // vendor paths) stay unresolved for identity-sensitive consumers, and
+        // resolve for capability emission through the gateway bridge, whose
+        // result never depends on the gateway's registered name.
+        let glm = maybe_get_canonical_model("enmaas", "rits/zai-org/glm-5-3").unwrap();
+        assert_eq!(glm.id.split('/').next().unwrap(), "zhipuai");
+
+        let republished = "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4";
+        assert!(maybe_get_canonical_model("enmaas", republished).is_none());
+
+        let muse = maybe_get_gateway_canonical_model("enmaas", republished).unwrap();
+        assert_eq!(muse.family.as_deref(), Some("muse-spark"));
+        assert_eq!(muse.reasoning, Some(true));
+        assert!(muse
+            .reasoning_efforts
+            .as_deref()
+            .is_some_and(|levels| levels.contains(&"xhigh".to_string())));
+        assert!(muse.cost.input.is_none() && muse.cost.output.is_none());
+
+        assert!(maybe_get_gateway_canonical_model(
+            "enmaas",
+            "rits/thinkingmachines/Inkling-2-Small"
+        )
+        .is_some());
+        assert!(
+            !maybe_get_gateway_canonical_model("enmaas", "unknown-model-xyz").is_some(),
+            "unknown ids must not bridge"
+        );
     }
 }

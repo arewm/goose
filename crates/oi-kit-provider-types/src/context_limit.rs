@@ -48,6 +48,7 @@ impl ContextLimitResolver {
                 maybe_get_canonical_model(&self.provider_name, model)
                     .map(|canonical| canonical.limit.context)
             })
+            .or_else(|| crate::canonical::provider_agnostic_context_limit(model))
             .unwrap_or(DEFAULT_CONTEXT_LIMIT)
     }
 
@@ -82,6 +83,7 @@ impl ContextLimitResolver {
 
         maybe_get_canonical_model(&self.provider_name, model)
             .map(|canonical| canonical.limit.context)
+            .or_else(|| crate::canonical::provider_agnostic_context_limit(model))
             .unwrap_or(DEFAULT_CONTEXT_LIMIT)
     }
 }
@@ -154,6 +156,41 @@ mod tests {
         assert_eq!(resolver.resolve_local("claude-sonnet-5-5", None), 1_000_000);
         assert_eq!(
             resolver.resolve_local("unknown", None),
+            DEFAULT_CONTEXT_LIMIT
+        );
+    }
+
+    #[test]
+    fn resolves_gateway_republished_ids_agnostically() {
+        use crate::canonical::provider_agnostic_context_limit;
+
+        // The regression cases from EnMaaS: gateway-prefixed, quant-tagged,
+        // and nested-vendor ids that the provider-relative lookup misses.
+        let muse =
+            maybe_get_canonical_model("huggingface", "meta-models/Muse-Spark-Open-816B-A42B")
+                .expect("vendor catalog row");
+        assert_eq!(
+            provider_agnostic_context_limit("rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4"),
+            Some(muse.limit.context)
+        );
+
+        let inkling =
+            maybe_get_canonical_model("thinkingmachines", "thinkingmachines/Inkling-2-Small")
+                .expect("vendor catalog row");
+        assert_eq!(
+            provider_agnostic_context_limit("rits/thinkingmachines/Inkling-2-Small"),
+            Some(inkling.limit.context)
+        );
+
+        // The resolver uses the agnostic pass only after the
+        // provider-relative lookup misses.
+        let resolver = ContextLimitResolver::new("unknown-gateway");
+        assert_eq!(
+            resolver.resolve_local("rits/thinkingmachines/Inkling-2-Small", None),
+            inkling.limit.context
+        );
+        assert_eq!(
+            resolver.resolve_local("definitely-not-a-model", None),
             DEFAULT_CONTEXT_LIMIT
         );
     }
