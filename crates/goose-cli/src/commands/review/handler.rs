@@ -110,38 +110,50 @@ pub async fn handle_review(opts: ReviewOptions) -> Result<()> {
         .parse()
         .map_err(|e: String| anyhow!("--severity: {e}"))?;
 
+    // Without an explicit `--range`, `git ls-files` discovers untracked
+    // files (tracked diffs do not name them).
+    let untracked = match untracked_root.as_ref() {
+        Some(root) => untracked_files(root, &opts.files)?,
+        None => Vec::new(),
+    };
+
+    if opts.summary_only {
+        // `--summary-only` short-circuits before any diff body is collected
+        // or decoded: print `git diff --stat` plus the untracked file list.
+        let summary = collect_diff_stat(&repo_root, opts.range.as_deref(), &opts.files)?;
+        if !summary.trim().is_empty() {
+            print!("{}", summary);
+        }
+        if !untracked.is_empty() {
+            println!("Untracked files:");
+            for path in &untracked {
+                println!(" {path}");
+            }
+        }
+        if summary.trim().is_empty() && untracked.is_empty() {
+            eprintln!("goose review: no changes to review");
+        }
+        return Ok(());
+    }
+
     let mut touched = touched_files(&repo_root, opts.range.as_deref(), &opts.files)?;
     let mut diff = collect_diff(&repo_root, opts.range.as_deref(), &opts.files)?;
 
-    // Without an explicit `--range`, `git diff HEAD` excludes untracked
-    // files entirely — brand-new files would silently miss the review.
-    // Synthesize a `new file` diff for each so the main pass and the
-    // checks see them.
     if let Some(untracked_root) = untracked_root.as_ref() {
-        let untracked = untracked_files(untracked_root, &opts.files)?;
         if !untracked.is_empty() {
             let untracked_diff = synthesize_untracked_diff(untracked_root, &untracked)?;
             diff.push_str(&untracked_diff);
-            for u in untracked {
-                if !touched.contains(&u) {
-                    touched.push(u);
+            for u in &untracked {
+                if !touched.contains(u) {
+                    touched.push(u.clone());
                 }
             }
         }
     }
     drop(untracked_root);
 
-    if diff.trim().is_empty() {
+    if diff.trim().is_empty() && untracked.is_empty() {
         eprintln!("goose review: no changes to review");
-        return Ok(());
-    }
-
-    // `--summary-only` short-circuits everything else: print `git
-    // diff --stat` and return without calling the agent. Mirrors
-    // `amp review --summary-only`.
-    if opts.summary_only {
-        let summary = collect_diff_stat(&repo_root, opts.range.as_deref(), &opts.files)?;
-        print!("{}", summary);
         return Ok(());
     }
 
@@ -409,7 +421,10 @@ fn add_diff_revision_and_paths(cmd: &mut Command, range: Option<&str>, files: &[
 
 fn touched_files(repo_root: &Path, range: Option<&str>, files: &[String]) -> Result<Vec<String>> {
     let mut cmd = review_git_command(repo_root);
-    cmd.arg("diff").arg("--no-ext-diff").arg("--name-only");
+    cmd.arg("diff")
+        .arg("--no-ext-diff")
+        .arg("--name-only")
+        .arg("-z");
     add_diff_revision_and_paths(&mut cmd, range, files);
     let out = cmd.output().context("git diff --name-only failed")?;
     if !out.status.success() {
@@ -418,11 +433,15 @@ fn touched_files(repo_root: &Path, range: Option<&str>, files: &[String]) -> Res
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    Ok(String::from_utf8(out.stdout)?
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.to_string())
-        .collect())
+    Ok(nul_separated_paths(&out.stdout))
+}
+
+fn nul_separated_paths(stdout: &[u8]) -> Vec<String> {
+    stdout
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
 }
 
 fn collect_diff(repo_root: &Path, range: Option<&str>, files: &[String]) -> Result<String> {
@@ -456,7 +475,7 @@ fn collect_diff_stat(repo_root: &Path, range: Option<&str>, files: &[String]) ->
 /// `git diff HEAD` would silently drop them).
 fn untracked_files(repo_root: &UntrackedRoot, files: &[String]) -> Result<Vec<String>> {
     let mut cmd = untracked_git_command(repo_root)?;
-    cmd.args(["ls-files", "--others", "--exclude-standard"]);
+    cmd.args(["ls-files", "--others", "--exclude-standard", "-z"]);
     if !files.is_empty() {
         cmd.arg("--");
         for f in files {
@@ -470,11 +489,7 @@ fn untracked_files(repo_root: &UntrackedRoot, files: &[String]) -> Result<Vec<St
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    Ok(String::from_utf8(out.stdout)?
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.to_string())
-        .collect())
+    Ok(nul_separated_paths(&out.stdout))
 }
 
 fn validated_relative_components(path: &Path) -> std::io::Result<Vec<&std::ffi::OsStr>> {
@@ -1068,14 +1083,18 @@ fn read_untracked_content(
 /// Synthesize a unified `new file` diff for each untracked path so
 /// downstream parsers and the review prompt can treat them as
 /// additions. Symlinks are represented by their link text, matching Git.
-/// Binary or unreadable files are skipped.
+/// Binary or unreadable files are skipped (and reported on stderr).
 fn synthesize_untracked_diff(repo_root: &UntrackedRoot, paths: &[String]) -> Result<String> {
     let mut out = String::new();
     for path in paths {
         let Some((mode, content)) = (match read_untracked_content(repo_root, Path::new(path)) {
             Ok(content) => content,
-            Err(_) => continue,
+            Err(error) => {
+                eprintln!("goose review: warning: could not read untracked file '{path}': {error}; skipping it");
+                continue;
+            }
         }) else {
+            eprintln!("goose review: warning: could not read untracked file '{path}'; skipping it");
             continue;
         };
         out.push_str(&format!("diff --git a/{path} b/{path}\n"));
@@ -1192,8 +1211,17 @@ mod tests {
         }
     }
 
+    fn hermetic_git_env() {
+        // Ignore the developer machine's global git config for every git
+        // child spawned by the review commands under test. Benign for the rest
+        // of the test binary: children simply become more deterministic.
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
+
     #[test]
     fn default_diff_includes_revision_path_named_head() {
+        hermetic_git_env();
         let dir = init_review_git_repo();
 
         let touched = touched_files(dir.path(), None, &[]).unwrap();
@@ -1207,6 +1235,7 @@ mod tests {
 
     #[test]
     fn diff_range_cannot_be_parsed_as_git_options() {
+        hermetic_git_env();
         let dir = init_review_git_repo();
         let sentinel = dir.path().join("output-sentinel");
         let output_range = format!("--output={}", sentinel.display());
