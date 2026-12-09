@@ -14,6 +14,7 @@ use fixtures::{
 };
 use fs_err as fs;
 use goose::acp::server::AcpProviderFactory;
+use goose::agents::tool_execution::APPROVAL_DENIAL_RESPONSE;
 use goose::config::base::CONFIG_YAML_NAME;
 use goose::config::GooseMode;
 use goose::session::{EnabledExtensionsState, SessionManager};
@@ -361,7 +362,7 @@ pub async fn run_load_mode<C: Connection>() {
                 include_str!("../acp_test_data/openai_tool_call.txt"),
             ),
             (
-                "The user has declined to run this tool.".to_string(),
+                APPROVAL_DENIAL_RESPONSE.to_string(),
                 include_str!("../acp_test_data/openai_tool_declined.txt"),
             ),
         ],
@@ -721,7 +722,7 @@ async fn run_mode_set_impl<C: Connection>(via: SetModeVia) {
                 include_str!("../acp_test_data/openai_tool_call.txt"),
             ),
             (
-                "The user has declined to run this tool.".to_string(),
+                APPROVAL_DENIAL_RESPONSE.to_string(),
                 include_str!("../acp_test_data/openai_tool_declined.txt"),
             ),
             (
