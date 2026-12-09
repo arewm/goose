@@ -99,18 +99,16 @@ impl ProviderEntry {
             model.auto_compact_token_limit = Some(auto_compact_token_limit);
         }
         // A declared alias inherits the canonical limits (output tokens,
-        // reasoning, vision) of the model it resolves to; the alias name
-        // itself is not in the canonical registry.
-        if let Some(resolved_model) =
-            find_declared_model(&self.metadata.known_models, &model.model_name)
-                .and_then(|declared| declared.resolved_model.clone())
-        {
-            model = model.with_alias_canonical_limits(&self.metadata.name, &resolved_model);
-        }
-        crate::model_config::materialize_catalog_model_config(
+        // reasoning, vision) of the model it resolves to — after config
+        // defaults, so an explicit GOOSE_MAX_TOKENS keeps winning — because
+        // the alias name itself is not in the canonical registry.
+        let resolved_model = find_declared_model(&self.metadata.known_models, &model.model_name)
+            .and_then(|declared| declared.resolved_model.clone());
+        crate::model_config::materialize_catalog_model_config_for_alias(
             &self.metadata.name,
             &self.catalog_provider_id,
             model,
+            resolved_model.as_deref(),
         )
     }
 

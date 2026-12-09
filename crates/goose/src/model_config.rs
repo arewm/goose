@@ -100,6 +100,33 @@ pub(crate) fn materialize_catalog_model_config(
     ))
 }
 
+/// Materialize a config whose model name may be a declared alias that resolves
+/// to a catalog-listed hosted model. Alias inheritance fills only unset fields
+/// from the resolved model's canonical entry, after config defaults have been
+/// applied — so an explicit `GOOSE_MAX_TOKENS` wins exactly as it does for
+/// non-alias models — and resolves the canonical entry through the declared
+/// catalog identity when the provider name has no catalog row of its own.
+pub fn materialize_catalog_model_config_for_alias(
+    provider_name: &str,
+    catalog_provider_id: &str,
+    model: ModelConfig,
+    resolved_model: Option<&str>,
+) -> Result<ModelConfig> {
+    let model = materialize_model_config_inner(model, provider_name, true)?;
+    // An alias-specific catalog row (same provider, matched on the alias
+    // name) is the most specific declaration, so it fills gaps first;
+    // the resolved hosted model only fills what remains. An explicitly
+    // configured GOOSE_MAX_TOKENS still wins, because it applied earlier.
+    let model = apply_canonical_limits(provider_name, catalog_provider_id, model);
+    let model = match resolved_model {
+        Some(resolved_model) => {
+            model.with_alias_canonical_limits(catalog_provider_id, resolved_model)
+        }
+        None => model,
+    };
+    Ok(model)
+}
+
 fn apply_canonical_limits(
     provider_name: &str,
     catalog_provider_id: &str,
@@ -626,5 +653,105 @@ mod catalog_output_limit_tests {
             apply_canonical_limits("perplexity", "perplexity-agent", ModelConfig::new(model));
 
         assert_eq!(config.max_tokens, max_tokens);
+    }
+}
+
+#[cfg(test)]
+mod alias_limits_tests {
+    use super::*;
+
+    // The resolved model of a declared alias appears under the zai catalog
+    // identity (the enmaas-anthropic provider's catalog_provider_id), not the
+    // gateway's own name.
+    const ALIAS_PROVIDER: &str = "enmaas-anthropic";
+    const ALIAS_MODEL: &str = "glm-5-3-low";
+    const RESOLVED_MODEL: &str = "rits/zai-org/glm-5-3";
+
+    #[test]
+    fn alias_limits_fill_unset_fields_like_non_alias_models() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PATH_ROOT", Some(temp_root.as_str())),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+        ]);
+
+        let config = materialize_catalog_model_config_for_alias(
+            ALIAS_PROVIDER,
+            ALIAS_PROVIDER,
+            ModelConfig::new(ALIAS_MODEL),
+            Some(RESOLVED_MODEL),
+        )
+        .unwrap();
+
+        assert_eq!(config.max_tokens, Some(131_072));
+        assert_eq!(config.reasoning, Some(true));
+    }
+
+    #[test]
+    fn alias_limits_do_not_override_config_defaults() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PATH_ROOT", Some(temp_root.as_str())),
+            ("GOOSE_MAX_TOKENS", Some("9999")),
+        ]);
+
+        let config = materialize_catalog_model_config_for_alias(
+            ALIAS_PROVIDER,
+            ALIAS_PROVIDER,
+            ModelConfig::new(ALIAS_MODEL),
+            Some(RESOLVED_MODEL),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.max_tokens,
+            Some(9999),
+            "GOOSE_MAX_TOKENS must win over alias canonical limits, as it does for non-alias models"
+        );
+    }
+
+    #[test]
+    fn alias_limits_apply_after_explicit_model_config() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PATH_ROOT", Some(temp_root.as_str())),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+        ]);
+
+        let config = materialize_catalog_model_config_for_alias(
+            ALIAS_PROVIDER,
+            ALIAS_PROVIDER,
+            ModelConfig::new(ALIAS_MODEL).with_max_tokens(Some(1000)),
+            Some(RESOLVED_MODEL),
+        )
+        .unwrap();
+
+        assert_eq!(config.max_tokens, Some(1000));
+    }
+
+    #[test]
+    fn no_alias_resolves_like_plain_materialization() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([
+            ("GOOSE_PATH_ROOT", Some(temp_root.as_str())),
+            ("GOOSE_MAX_TOKENS", None::<&str>),
+        ]);
+
+        let aliased = materialize_catalog_model_config_for_alias(
+            ALIAS_PROVIDER,
+            ALIAS_PROVIDER,
+            ModelConfig::new(RESOLVED_MODEL),
+            None,
+        )
+        .unwrap();
+        let plain =
+            materialize_model_config(ALIAS_PROVIDER, ModelConfig::new(RESOLVED_MODEL)).unwrap();
+
+        assert_eq!(aliased.max_tokens, plain.max_tokens);
+        assert_eq!(aliased.reasoning, plain.reasoning);
     }
 }
