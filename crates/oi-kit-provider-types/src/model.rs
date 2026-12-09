@@ -200,7 +200,7 @@ impl ModelConfig {
     fn apply_canonical_model_info(&mut self, canonical: Option<&crate::canonical::CanonicalModel>) {
         if let Some(canonical) = canonical {
             if self.max_tokens.is_none() {
-                self.max_tokens = canonical_output_limit(&canonical);
+                self.max_tokens = canonical_output_limit(canonical);
             }
             if self.reasoning.is_none() {
                 self.reasoning = canonical.reasoning;
@@ -354,7 +354,7 @@ impl ModelConfig {
 
         self.is_openai_reasoning_model()
             || self.model_name.to_lowercase().contains("claude")
-            || Self::is_gemini3_reasoning_model_name(&self.model_name)
+            || Self::is_gemini_3_or_later_model_name(&self.model_name)
             || self.is_glm_5_3_reasoning_model()
             || self.is_kimi_k3_reasoning_model()
             || is_xai_reasoning_model(&self.model_name)
@@ -392,9 +392,16 @@ impl ModelConfig {
             .any(|segments| segments == ["kimi", "k3"])
     }
 
-    fn is_gemini3_reasoning_model_name(model_name: &str) -> bool {
+    fn is_gemini_3_or_later_model_name(model_name: &str) -> bool {
         let lower = model_name.to_lowercase();
-        lower.starts_with("gemini-3") || lower.contains("/gemini-3") || lower.contains("-gemini-3")
+        let mut after_gemini = false;
+        for segment in lower.split(['/', '-', '.']) {
+            if after_gemini && segment.parse::<u32>().is_ok_and(|major| major >= 3) {
+                return true;
+            }
+            after_gemini = segment == "gemini";
+        }
+        false
     }
 
     pub fn max_output_tokens(&self) -> i32 {
@@ -403,7 +410,7 @@ impl ModelConfig {
         }
 
         let lower = self.model_name.to_lowercase();
-        if lower.contains("gemini-2.5") || Self::is_gemini3_reasoning_model_name(&self.model_name) {
+        if lower.contains("gemini-2.5") || Self::is_gemini_3_or_later_model_name(&self.model_name) {
             return 65_536;
         }
 
@@ -1159,6 +1166,8 @@ mod tests {
             assert!(ModelConfig::new("o3-mini").is_reasoning_model());
             assert!(ModelConfig::new("claude-sonnet-4").is_reasoning_model());
             assert!(ModelConfig::new("gemini-3-pro").is_reasoning_model());
+            assert!(ModelConfig::new("gemini-4-hydrogen").is_reasoning_model());
+            assert!(ModelConfig::new("google/gemini-4-neon").is_reasoning_model());
             assert!(ModelConfig::new("glm-5.3").is_reasoning_model());
             assert!(
                 ModelConfig::new("data_workflow_tools.goose.goose-glm-5-3").is_reasoning_model()
@@ -1232,6 +1241,14 @@ mod tests {
             );
             assert_eq!(
                 ModelConfig::new("gemini-3-pro-preview").max_output_tokens(),
+                65_536
+            );
+            assert_eq!(
+                ModelConfig::new("gemini-4-hydrogen").max_output_tokens(),
+                65_536
+            );
+            assert_eq!(
+                ModelConfig::new("google/gemini-4-neon").max_output_tokens(),
                 65_536
             );
         }

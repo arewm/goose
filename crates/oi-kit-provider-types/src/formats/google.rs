@@ -41,6 +41,31 @@ pub fn get_thought_signature(metadata: &Option<ProviderMetadata>) -> Option<&str
         .and_then(|v| v.as_str())
 }
 
+fn tool_name_for_response<'a>(
+    tool_names: &'a HashMap<String, String>,
+    fallback_tool_names: &'a HashMap<String, (usize, String)>,
+    response_id: &'a str,
+) -> &'a str {
+    tool_names
+        .get(response_id)
+        .map(String::as_str)
+        .or_else(|| {
+            fallback_tool_names
+                .get(response_id)
+                .filter(|(count, _)| *count == 1)
+                .map(|(_, name)| name.as_str())
+        })
+        .unwrap_or(response_id)
+}
+
+fn is_user_loop_boundary(message: &Message) -> bool {
+    message.role == Role::User
+        && message
+            .content
+            .iter()
+            .any(|content| !matches!(content, MessageContentBlock::ToolResponse(_)))
+}
+
 fn insert_thought_signature(part: &mut Map<String, Value>, signature: &str) {
     part.insert(THOUGHT_SIGNATURE_KEY.to_string(), json!(signature));
 }
@@ -79,7 +104,12 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
         })
         .collect();
 
-    let fallback_tool_names: HashMap<_, _> = filtered
+    // Last-resort names for response ids that never matched a request in the
+    // conversation. Ambiguous reuses are dropped: an id used by several calls
+    // says nothing about which one a stray response belongs to, and guessing
+    // from a *future* call scrambles the call/result pairing.
+    let mut fallback_tool_names: HashMap<String, (usize, String)> = HashMap::new();
+    for (id, name) in filtered
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|content| match content {
@@ -90,17 +120,70 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
                 .map(|tool_call| (request.id.as_str(), sanitize_function_name(&tool_call.name))),
             _ => None,
         })
-        .collect();
+    {
+        fallback_tool_names
+            .entry(id.to_string())
+            .and_modify(|(count, _)| *count += 1)
+            .or_insert((1, name));
+    }
 
+    // Record names as we walk the conversation so a reused tool-call id
+    // resolves to the nearest preceding request, not a later overwrite.
     let mut tool_names: HashMap<String, String> = HashMap::new();
 
+    let active_loop_start_idx = filtered
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| is_user_loop_boundary(m))
+        .map(|(i, _)| i);
+
+    // A user message mixing regular content with tool responses can't be
+    // rendered faithfully as-is: the tool response must stay adjacent to the
+    // model call it answers. Split it so the response renders first, then the
+    // remaining content; the coalescer inserts any needed alternation bridge
+    // after the response.
+    let entries: Vec<(usize, std::borrow::Cow<'_, Message>)> = filtered
+        .iter()
+        .enumerate()
+        .flat_map(|(idx, &message)| {
+            let has_response = message
+                .content
+                .iter()
+                .any(|c| matches!(c, MessageContentBlock::ToolResponse(_)));
+            let has_other = message
+                .content
+                .iter()
+                .any(|c| !matches!(c, MessageContentBlock::ToolResponse(_)));
+            if message.role != Role::User || !has_response || !has_other {
+                return vec![(idx, std::borrow::Cow::Borrowed(message))];
+            }
+            let mut response = Message::new(Role::User, message.created, Vec::new());
+            let mut rest = Message::new(Role::User, message.created, Vec::new());
+            response.metadata = message.metadata.clone();
+            rest.metadata = message.metadata.clone();
+            for block in message.content.iter().cloned() {
+                match block {
+                    MessageContentBlock::ToolResponse(_) => response.content.push(block),
+                    _ => rest.content.push(block),
+                }
+            }
+            vec![
+                (idx, std::borrow::Cow::Owned(response)),
+                (idx, std::borrow::Cow::Owned(rest)),
+            ]
+        })
+        .collect();
+
     let mut raw_contents: Vec<Value> = Vec::new();
-    for message in &filtered {
+    for (idx, message) in entries {
         let role = if message.role == Role::User {
             "user"
         } else {
             "model"
         };
+        // Only the model calls in the active loop carry signatures.
+        let include_signature = active_loop_start_idx.is_none_or(|start_idx| idx >= start_idx);
         let mut parts = Vec::new();
         for message_content in message.content.iter() {
             match message_content {
@@ -111,147 +194,139 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
                 }
                 MessageContentBlock::ToolRequest(request) => match &request.tool_call {
                     Ok(tool_call) => {
-                        let fn_name = sanitize_function_name(&tool_call.name);
-                        tool_names.insert(request.id.clone(), fn_name.clone());
+                        let name = sanitize_function_name(&tool_call.name);
+                        tool_names.insert(request.id.clone(), name.clone());
 
                         let mut function_call_part = Map::new();
                         function_call_part.insert("id".to_string(), json!(request.id));
-                        function_call_part.insert(
-                            "name".to_string(),
-                            json!(fn_name),
-                        );
+                        function_call_part.insert("name".to_string(), json!(name));
 
-                            if let Some(args) = &tool_call.arguments {
-                                if !args.is_empty() {
-                                    function_call_part
-                                        .insert("args".to_string(), args.clone().into());
-                                }
+                        if let Some(args) = &tool_call.arguments {
+                            if !args.is_empty() {
+                                function_call_part.insert("args".to_string(), args.clone().into());
                             }
+                        }
 
-                            let mut part = Map::new();
-                            part.insert("functionCall".to_string(), json!(function_call_part));
+                        let mut part = Map::new();
+                        part.insert("functionCall".to_string(), json!(function_call_part));
 
+                        if include_signature && message.role != Role::User {
                             if let Some(signature) = get_thought_signature(&request.metadata) {
                                 insert_thought_signature(&mut part, signature);
                             } else {
-                                insert_thought_signature(
-                                    &mut part,
-                                    SYNTHETIC_THOUGHT_SIGNATURE,
-                                );
+                                // Assigned to the first unsigned call of the
+                                // *final coalesced* model turn, not of this
+                                // raw message — coalescing can merge calls
+                                // from several assistant messages into one turn.
+                                part.insert("__needs_synthetic".to_string(), json!(true));
                             }
+                        }
 
-                            parts.push(json!(part));
-                        }
-                        Err(e) => {
-                            parts.push(json!({"text":format!("Error: {}", e)}));
-                        }
-                    },
-                    MessageContentBlock::ToolResponse(response) => match &response.tool_result {
-                        Ok(result) => {
-                            let mut tool_content = Vec::new();
-                            let mut media = Vec::new();
-                            for content in result.content.iter().cloned() {
-                                let inline = match &content {
-                                    ContentBlock::Image(image) => {
-                                        Some((image.mime_type.clone(), image.data.clone()))
-                                    }
-                                    ContentBlock::Resource(embedded) => match &embedded.resource {
-                                        ResourceContents::BlobResourceContents {
-                                            blob,
-                                            mime_type,
-                                            ..
-                                        } => mime_type
-                                            .clone()
-                                            .filter(|m| !m.is_empty())
-                                            .map(|mime| (mime, blob.clone())),
-                                        _ => None,
-                                    },
-                                    _ => None,
-                                };
-                                match inline {
-                                    Some((mime, data)) if nested_function_response_media => {
-                                        media.push(json!({
-                                            "inlineData": {"mimeType": mime, "data": data}
-                                        }));
-                                    }
-                                    Some((mime, data)) => {
-                                        parts.push(json!({
-                                            "inline_data": {"mime_type": mime, "data": data}
-                                        }));
-                                    }
-                                    None => tool_content.push(content),
+                        parts.push(json!(part));
+                    }
+                    Err(e) => {
+                        parts.push(json!({"text":format!("Error: {}", e)}));
+                    }
+                },
+                MessageContentBlock::ToolResponse(response) => match &response.tool_result {
+                    Ok(result) => {
+                        let mut tool_content = Vec::new();
+                        let mut media = Vec::new();
+                        for content in result.content.iter().cloned() {
+                            let inline = match &content {
+                                ContentBlock::Image(image) => {
+                                    Some((image.mime_type.clone(), image.data.clone()))
                                 }
-                            }
-                            let mut text = tool_content
-                                .iter()
-                                .filter_map(|c| match c {
-                                    ContentBlock::Text(t) => Some(t.text.clone()),
-                                    ContentBlock::Resource(raw_embedded_resource) => Some(
-                                        extract_text_from_resource(&raw_embedded_resource.resource),
-                                    ),
+                                ContentBlock::Resource(embedded) => match &embedded.resource {
+                                    ResourceContents::BlobResourceContents {
+                                        blob,
+                                        mime_type,
+                                        ..
+                                    } => mime_type
+                                        .clone()
+                                        .filter(|m| !m.is_empty())
+                                        .map(|mime| (mime, blob.clone())),
                                     _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-
-                            if text.is_empty() {
-                                text = "Tool call is done.".to_string();
+                                },
+                                _ => None,
+                            };
+                            match inline {
+                                Some((mime, data)) if nested_function_response_media => {
+                                    media.push(json!({
+                                        "inlineData": {"mimeType": mime, "data": data}
+                                    }));
+                                }
+                                Some((mime, data)) => {
+                                    parts.push(json!({
+                                        "inline_data": {"mime_type": mime, "data": data}
+                                    }));
+                                }
+                                None => tool_content.push(content),
                             }
-                            let name = tool_names
-                                .get(response.id.as_str())
-                                .map(String::as_str)
-                                .or_else(|| fallback_tool_names.get(response.id.as_str()).map(String::as_str))
-                                .unwrap_or(response.id.as_str());
-                            let part =
-                                build_function_response_part(&response.id, name, text, media);
-                            parts.push(json!(part));
                         }
-                        Err(e) => {
-                            let name = tool_names
-                                .get(response.id.as_str())
-                                .map(String::as_str)
-                                .or_else(|| fallback_tool_names.get(response.id.as_str()).map(String::as_str))
-                                .unwrap_or(response.id.as_str());
-                            let part = build_function_response_part(
-                                &response.id,
-                                name,
-                                format!("Error: {}", format_tool_result_error(e)),
-                                Vec::new(),
-                            );
-                            parts.push(json!(part));
+                        let mut text = tool_content
+                            .iter()
+                            .filter_map(|c| match c {
+                                ContentBlock::Text(t) => Some(t.text.clone()),
+                                ContentBlock::Resource(raw_embedded_resource) => Some(
+                                    extract_text_from_resource(&raw_embedded_resource.resource),
+                                ),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+
+                        if text.is_empty() {
+                            text = "Tool call is done.".to_string();
                         }
-                    },
-                    MessageContentBlock::Thinking(_) => {}
-                    MessageContentBlock::Image(image) => {
+                        let name =
+                            tool_name_for_response(&tool_names, &fallback_tool_names, &response.id);
+                        let part = build_function_response_part(&response.id, name, text, media);
+                        parts.push(json!(part));
+                    }
+                    Err(e) => {
+                        let name =
+                            tool_name_for_response(&tool_names, &fallback_tool_names, &response.id);
+                        let part = build_function_response_part(
+                            &response.id,
+                            name,
+                            format!("Error: {}", format_tool_result_error(e)),
+                            Vec::new(),
+                        );
+                        parts.push(json!(part));
+                    }
+                },
+                MessageContentBlock::Thinking(_) => {}
+                MessageContentBlock::Image(image) => {
+                    parts.push(json!({
+                        "inline_data": {
+                            "mime_type": image.mime_type,
+                            "data": image.data,
+                        }
+                    }));
+                }
+                MessageContentBlock::Document(document) => {
+                    if document_media_type_is_supported(&document.mime_type) {
                         parts.push(json!({
                             "inline_data": {
-                                "mime_type": image.mime_type,
-                                "data": image.data,
+                                "mime_type": document.mime_type,
+                                "data": document.data,
                             }
                         }));
-                    }
-                    MessageContentBlock::Document(document) => {
-                        if document_media_type_is_supported(&document.mime_type) {
-                            parts.push(json!({
-                                "inline_data": {
-                                    "mime_type": document.mime_type,
-                                    "data": document.data,
-                                }
-                            }));
-                        } else {
-                            parts.push(json!({
+                    } else {
+                        parts.push(json!({
                                 "text": unsupported_document_text(document, UNSUPPORTED_MEDIA_TYPE_REASON)
                             }));
-                        }
                     }
-
-                    _ => {}
                 }
-            }
-            if !parts.is_empty() {
-                raw_contents.push(json!({"role": role, "parts": parts}));
+
+                _ => {}
             }
         }
+        if !parts.is_empty() {
+            raw_contents.push(json!({"role": role, "parts": parts}));
+        }
+    }
 
     let mut coalesced: Vec<Value> = Vec::new();
     for mut item in raw_contents {
@@ -276,19 +351,29 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
                     let last_has_fn_response = last
                         .get("parts")
                         .and_then(|p| p.as_array())
-                        .map(|arr| arr.iter().any(|part| part.get("functionResponse").is_some()))
+                        .map(|arr| {
+                            arr.iter()
+                                .any(|part| part.get("functionResponse").is_some())
+                        })
                         .unwrap_or(false);
-                    let item_has_fn_response =
-                        parts.iter().any(|part| part.get("functionResponse").is_some());
+                    let item_has_fn_response = parts
+                        .iter()
+                        .any(|part| part.get("functionResponse").is_some());
 
                     if last_has_fn_response != item_has_fn_response {
                         // Google Gemini forbids mixing `functionResponse` and regular text
-                        // in the same user turn. If a tool-response turn is immediately followed
-                        // by user text (or vice versa), Gemini also forbids consecutive user turns.
-                        // Insert an intermediate model turn to bridge them and preserve strict alternation.
+                        // in the same user turn, and also forbids consecutive same-role turns.
+                        // Insert an intermediate model turn to bridge them and preserve strict
+                        // alternation. The acknowledgment only makes sense once a response arrived;
+                        // in the other direction the bridge is a placeholder.
+                        let bridge = if item_has_fn_response {
+                            "..."
+                        } else {
+                            "I have received the tool output."
+                        };
                         coalesced.push(json!({
                             "role": "model",
-                            "parts": [{"text": "I have received the tool output."}]
+                            "parts": [{"text": bridge}]
                         }));
                         coalesced.push(json!({"role": role, "parts": parts}));
                         continue;
@@ -303,6 +388,37 @@ pub fn format_messages(messages: &[Message], nested_function_response_media: boo
         }
 
         coalesced.push(json!({"role": role, "parts": parts}));
+    }
+
+    // Synthetic signatures go on the first *unsigned* function call of each
+    // *final* model turn; a signed first call still consumes the slot. Real
+    // per-part signatures are preserved. Sign-off can't
+    // happen during the raw pass: coalescing merges parallel calls that were
+    // split across raw messages into one turn.
+    for entry in &mut coalesced {
+        let is_model = entry.get("role").and_then(|r| r.as_str()) == Some("model");
+        let Some(parts) = entry.get_mut("parts").and_then(|p| p.as_array_mut()) else {
+            continue;
+        };
+        let mut synthetic_available = is_model;
+        for part in parts {
+            let Some(obj) = part.as_object_mut() else {
+                continue;
+            };
+            if obj.get("functionCall").is_none() {
+                continue;
+            }
+            let had_marker = obj.remove("__needs_synthetic").is_some();
+            if synthetic_available {
+                synthetic_available = false;
+                if had_marker && obj.get(THOUGHT_SIGNATURE_KEY).is_none() {
+                    obj.insert(
+                        THOUGHT_SIGNATURE_KEY.to_string(),
+                        json!(SYNTHETIC_THOUGHT_SIGNATURE),
+                    );
+                }
+            }
+        }
     }
 
     coalesced
@@ -658,8 +774,15 @@ where
             }
         };
 
+        let is_refusal = last_finish_reason.as_deref().is_some_and(|reason| {
+            matches!(
+                reason,
+                "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
+            )
+        });
+
         for part in buffered_parts {
-            if stream_error.is_some() && part.get("functionCall").is_some() {
+            if (stream_error.is_some() || is_refusal) && part.get("functionCall").is_some() {
                 continue;
             }
             if let Some(content) =
@@ -2379,7 +2502,9 @@ data: [DONE]"#;
         let message = response_to_message(response).unwrap();
         assert_eq!(message.role, Role::Assistant);
         assert_eq!(message.content.len(), 1);
-        let tool_req = message.content[0].as_tool_request().expect("Expected tool request");
+        let tool_req = message.content[0]
+            .as_tool_request()
+            .expect("Expected tool request");
         match &tool_req.tool_call {
             Err(err) => {
                 assert_eq!(err.code, ErrorCode::INVALID_REQUEST);
@@ -2390,7 +2515,7 @@ data: [DONE]"#;
     }
 
     #[test]
-    fn test_response_to_message_with_max_tokens() {
+    fn test_response_to_message_with_max_tokens_text_only() {
         let response = json!({
             "candidates": [{
                 "content": {
@@ -2449,7 +2574,10 @@ data: [DONE]"#;
                 }
             }
         }
-        assert!(emitted_tool_request, "Expected synthetic tool request on MALFORMED_FUNCTION_CALL");
+        assert!(
+            emitted_tool_request,
+            "Expected synthetic tool request on MALFORMED_FUNCTION_CALL"
+        );
     }
 
     #[tokio::test]
@@ -2476,7 +2604,10 @@ data: [DONE]"#;
                 }
             }
         }
-        assert!(token_limit_reached, "Expected output_token_limit_reached metadata flag on MAX_TOKENS");
+        assert!(
+            token_limit_reached,
+            "Expected output_token_limit_reached metadata flag on MAX_TOKENS"
+        );
     }
 
     #[tokio::test]
@@ -2492,18 +2623,23 @@ data: [DONE]"#;
         let mut received_refusal = false;
         while let Some(result) = message_stream.next().await {
             if let Err(err) = result {
-                if let Some(ProviderError::Refusal { details, category }) = err.downcast_ref::<ProviderError>() {
+                if let Some(ProviderError::Refusal { details, category }) =
+                    err.downcast_ref::<ProviderError>()
+                {
                     assert!(details.contains("SAFETY"));
                     assert_eq!(category.as_deref(), Some("SAFETY"));
                     received_refusal = true;
                 }
             }
         }
-        assert!(received_refusal, "Expected Refusal error on SAFETY finishReason");
+        assert!(
+            received_refusal,
+            "Expected Refusal error on SAFETY finishReason"
+        );
     }
 
     #[test]
-    fn test_format_messages_preserves_thought_signatures_across_historical_turns() {
+    fn test_format_messages_drops_stale_thought_signatures_before_the_active_loop() {
         const SIG1: &str = "signature_turn_1";
         const SIG2: &str = "signature_turn_2";
 
@@ -2542,24 +2678,135 @@ data: [DONE]"#;
         let resp2 = set_up_tool_response_message("call_2", vec![ContentBlock::text("file.txt")]);
 
         let user3 = set_up_text_message("Third user turn", Role::User);
-
-        let messages = vec![user1, assistant1, resp1, user2, assistant2, resp2, user3];
-        let payload = format_messages(&messages, false);
-
-        // Turn 1 assistant tool call at index 1 must preserve SIG1
-        assert_eq!(payload[1]["role"], "model");
-        assert_eq!(
-            payload[1]["parts"][0]["thoughtSignature"],
-            SIG1,
-            "Historical function call must preserve its thought signature"
+        let mut req3 = CallToolRequestParams::new("shell");
+        req3.arguments = Some(object!({"command": "pwd"}));
+        let sig3_meta = metadata_with_signature("signature_turn_3");
+        let assistant3 = Message::new(
+            Role::Assistant,
+            0,
+            vec![MessageContentBlock::tool_request_with_metadata(
+                "call_3".to_string(),
+                Ok(req3),
+                Some(&sig3_meta),
+            )],
         );
 
-        // Turn 2 assistant tool call at index 3 must still have SIG2
+        let messages = vec![
+            user1, assistant1, resp1, user2, assistant2, resp2, user3, assistant3,
+        ];
+        let payload = format_messages(&messages, false);
+
+        // Historical turns (before the last user boundary) drop signatures;
+        // the API only validates signatures from the active loop.
+        assert_eq!(payload[1]["role"], "model");
+        assert!(
+            payload[1]["parts"][0].get("thoughtSignature").is_none(),
+            "Historical function call must not send a stale thought signature"
+        );
         assert_eq!(payload[3]["role"], "model");
+        assert!(
+            payload[3]["parts"][0].get("thoughtSignature").is_none(),
+            "Historical function call must not send a stale thought signature"
+        );
+
+        // The assistant turn inside the active loop keeps its signature.
+        assert_eq!(payload[5]["role"], "model");
         assert_eq!(
-            payload[3]["parts"][0]["thoughtSignature"],
-            SIG2,
-            "Recent function call must preserve its thought signature"
+            payload[5]["parts"][0]["thoughtSignature"], "signature_turn_3",
+            "Active-loop function call must preserve its thought signature"
+        );
+        let _ = SIG2;
+    }
+
+    #[test]
+    fn test_format_messages_splits_mixed_user_message_keeping_call_response_adjacency() {
+        let user1 = set_up_text_message("Do task", Role::User);
+
+        let mut req1 = CallToolRequestParams::new("shell");
+        req1.arguments = Some(object!({"command": "pwd"}));
+        let sig1_meta = metadata_with_signature("sig_pwd");
+        let assistant1 = Message::new(
+            Role::Assistant,
+            0,
+            vec![MessageContentBlock::tool_request_with_metadata(
+                "call_1".to_string(),
+                Ok(req1),
+                Some(&sig1_meta),
+            )],
+        );
+
+        // A single user message mixing regular text with the tool response.
+        let mixed = Message::new(
+            Role::User,
+            0,
+            vec![
+                MessageContentBlock::text("also, use zsh"),
+                MessageContentBlock::tool_response(
+                    "call_1".to_string(),
+                    Ok(CallToolResult::success(vec![ContentBlock::text("/home")])),
+                ),
+            ],
+        );
+
+        let payload = format_messages(&[user1, assistant1, mixed], false);
+
+        // The tool response must stay adjacent to the model call it answers.
+        assert_eq!(payload[1]["role"], "model");
+        assert!(payload[1]["parts"][0].get("functionCall").is_some());
+        assert_eq!(payload[2]["role"], "user");
+        assert!(payload[2]["parts"][0].get("functionResponse").is_some());
+        assert_eq!(payload[2]["parts"].as_array().unwrap().len(), 1);
+
+        // The regular text follows behind an alternation bridge.
+        assert_eq!(payload[3]["role"], "model");
+        assert_eq!(payload[4]["role"], "user");
+        assert_eq!(payload[4]["parts"][0]["text"], "also, use zsh");
+
+        for i in 0..payload.len() - 1 {
+            assert_ne!(payload[i]["role"], payload[i + 1]["role"]);
+        }
+    }
+
+    #[test]
+    fn test_format_messages_two_assistant_messages_become_one_parallel_call_turn_with_one_synthetic(
+    ) {
+        let user1 = set_up_text_message("Do two things", Role::User);
+
+        let mut req1 = CallToolRequestParams::new("shell");
+        req1.arguments = Some(object!({"command": "pwd"}));
+        let assistant1 = Message::new(
+            Role::Assistant,
+            0,
+            vec![MessageContentBlock::tool_request(
+                "call_1".to_string(),
+                Ok(req1),
+            )],
+        );
+        let mut req2 = CallToolRequestParams::new("shell");
+        req2.arguments = Some(object!({"command": "ls"}));
+        let assistant2 = Message::new(
+            Role::Assistant,
+            0,
+            vec![MessageContentBlock::tool_request(
+                "call_2".to_string(),
+                Ok(req2),
+            )],
+        );
+
+        let payload = format_messages(&[user1, assistant1, assistant2], false);
+
+        assert_eq!(payload.len(), 2);
+        assert_eq!(payload[1]["role"], "model");
+        let parts = payload[1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0].get("thoughtSignature").and_then(|v| v.as_str()),
+            Some(SYNTHETIC_THOUGHT_SIGNATURE),
+            "first unsigned call in a merged turn gets the synthetic signature"
+        );
+        assert!(
+            parts[1].get("thoughtSignature").is_none(),
+            "second call in the same parallel turn gets no signature"
         );
     }
 
@@ -2615,7 +2862,10 @@ data: [DONE]"#;
         assert_eq!(payload[4]["role"], "user");
         assert_eq!(payload[4]["parts"].as_array().unwrap().len(), 2);
         assert_eq!(payload[4]["parts"][0]["text"], "continue");
-        assert_eq!(payload[4]["parts"][1]["text"], "<turn-context>...</turn-context>");
+        assert_eq!(
+            payload[4]["parts"][1]["text"],
+            "<turn-context>...</turn-context>"
+        );
 
         // Verify strict alternation
         for i in 0..payload.len() - 1 {
@@ -2681,10 +2931,50 @@ data: [DONE]"#;
 
         // Model turn 2
         assert_eq!(payload[3]["role"], "model");
-        assert_eq!(payload[3]["parts"][0]["functionCall"]["name"], "todo__todo_write");
+        assert_eq!(
+            payload[3]["parts"][0]["functionCall"]["name"],
+            "todo__todo_write"
+        );
 
         // User turn 2 (functionResponse) MUST match "todo__todo_write"
         assert_eq!(payload[4]["role"], "user");
-        assert_eq!(payload[4]["parts"][0]["functionResponse"]["name"], "todo__todo_write");
+        assert_eq!(
+            payload[4]["parts"][0]["functionResponse"]["name"],
+            "todo__todo_write"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_streaming_safety_refusal_drops_buffered_function_call() {
+        use futures::StreamExt;
+
+        let lines = [
+            r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"call_123","name":"test_tool","args":{"param":"value"}}}]}}]}"#,
+            r#"data: {"candidates":[{"finishReason":"SAFETY"}]}"#,
+        ];
+        let stream = futures::stream::iter(lines.map(|line| Ok(line.to_string())));
+        let mut messages = std::pin::pin!(response_to_streaming_message(stream));
+
+        let mut saw_tool_call = false;
+        let mut saw_refusal = false;
+        while let Some(result) = messages.next().await {
+            match result {
+                Ok((Some(msg), _)) if !msg.content.is_empty() => saw_tool_call = true,
+                Ok(_) => {}
+                Err(err) => {
+                    if matches!(
+                        err.downcast_ref::<ProviderError>(),
+                        Some(ProviderError::Refusal { .. })
+                    ) {
+                        saw_refusal = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            !saw_tool_call,
+            "refused stream must not emit buffered function calls"
+        );
+        assert!(saw_refusal, "expected Refusal error on SAFETY finishReason");
     }
 }
