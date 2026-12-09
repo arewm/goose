@@ -54,7 +54,9 @@ static READER_PARKED: AtomicBool = AtomicBool::new(false);
 static READER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Guard that marks stdin as yielded to another prompt while alive.
-pub struct StdinYield;
+/// Only `acquire` can construct it, so an unmatched construction cannot skew
+/// the yield depth.
+pub struct StdinYield(());
 
 impl StdinYield {
     pub fn acquire() -> Self {
@@ -70,7 +72,7 @@ impl StdinYield {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        StdinYield
+        StdinYield(())
     }
 }
 
