@@ -35,11 +35,14 @@ use tokio_util::sync::CancellationToken;
 /// Hold-window duration before a queued message auto-sends.
 const HOLD_WINDOW_MS: i32 = 3000;
 
-/// Set while another component (elicitation, tool confirmation) owns
+/// Non-zero while another component (elicitation, tool confirmation) owns
 /// stdin; the type-ahead reader parks — restoring the terminal — until
-/// it is cleared, so the two never fight over keystrokes.
-static STDIN_YIELDED: AtomicBool = AtomicBool::new(false);
+/// all guards drop, so the two never fight over keystrokes.
 static STDIN_YIELD_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+fn is_stdin_yielded() -> bool {
+    STDIN_YIELD_DEPTH.load(Ordering::Acquire) > 0
+}
 
 /// Set by the type-ahead reader once it has parked and fully restored
 /// the terminal, so a yielding prompt knows stdin is exclusively its
@@ -56,7 +59,6 @@ pub struct StdinYield;
 impl StdinYield {
     pub fn acquire() -> Self {
         STDIN_YIELD_DEPTH.fetch_add(1, Ordering::AcqRel);
-        STDIN_YIELDED.store(true, Ordering::Release);
         // Wait briefly for the reader to park and restore the terminal
         // before the prompt changes terminal modes itself. Skipped
         // entirely when no reader thread is alive.
@@ -74,9 +76,7 @@ impl StdinYield {
 
 impl Drop for StdinYield {
     fn drop(&mut self) {
-        if STDIN_YIELD_DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
-            STDIN_YIELDED.store(false, Ordering::Release);
-        }
+        STDIN_YIELD_DEPTH.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -644,7 +644,7 @@ pub fn spawn_typeahead_reader(
                     }
                     ReaderExit::Yielded => {
                         READER_PARKED.store(true, Ordering::Release);
-                        while STDIN_YIELDED.load(Ordering::Acquire) {
+                        while is_stdin_yielded() {
                             if thread_stop.load(Ordering::Acquire) || cancel_token.is_cancelled() {
                                 READER_PARKED.store(false, Ordering::Release);
                                 READER_ACTIVE.store(false, Ordering::Release);
@@ -921,7 +921,7 @@ fn reader_loop(
             salvage_partial_line(queue, &mut buffer, browsing, true, line_visible);
             return ReaderExit::Stop;
         }
-        if STDIN_YIELDED.load(Ordering::Acquire) {
+        if is_stdin_yielded() {
             salvage_partial_line(queue, &mut buffer, browsing, false, line_visible);
             return ReaderExit::Yielded;
         }
@@ -1673,13 +1673,13 @@ mod tests {
     #[test]
     fn stdin_yield_nested_guards_keep_yield_until_outer_drops() {
         let outer = StdinYield::acquire();
-        assert!(STDIN_YIELDED.load(Ordering::Acquire));
+        assert!(is_stdin_yielded());
         {
             let _inner = StdinYield::acquire();
-            assert!(STDIN_YIELDED.load(Ordering::Acquire));
+            assert!(is_stdin_yielded());
         }
-        assert!(STDIN_YIELDED.load(Ordering::Acquire));
+        assert!(is_stdin_yielded());
         drop(outer);
-        assert!(!STDIN_YIELDED.load(Ordering::Acquire));
+        assert!(!is_stdin_yielded());
     }
 }

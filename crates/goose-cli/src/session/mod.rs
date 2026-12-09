@@ -3017,7 +3017,7 @@ async fn prompt_elicitation(
             Ok(should_cancel)
         }
         Err(error) if error.is::<InactiveElicitation>() => {
-            elicitation::discard_pending_input()?;
+            tokio::task::spawn_blocking(elicitation::discard_pending_input).await??;
             output::render_text(
                 "Information request is no longer active.",
                 Some(Color::Yellow),

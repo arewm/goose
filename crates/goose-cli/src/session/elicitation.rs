@@ -44,6 +44,8 @@ pub async fn collect_pending_input(
     has_prompted_elicitation: &mut bool,
 ) -> anyhow::Result<Option<ElicitationInput>> {
     let require_fresh_input = *has_prompted_elicitation;
+    let _stdin_yielded =
+        tokio::task::spawn_blocking(crate::session::queue::StdinYield::acquire).await?;
     let input_cancel = turn_cancel.child_token();
     let _cancel_on_drop = input_cancel.clone().drop_guard();
     let mut task = tokio::task::spawn_blocking({
@@ -74,7 +76,7 @@ pub async fn collect_pending_input(
     *has_prompted_elicitation |= input.is_some();
     if !pending.is_active() {
         if input.is_some() {
-            discard_pending_input()?;
+            tokio::task::spawn_blocking(discard_pending_input).await??;
         }
         return Ok(None);
     }
