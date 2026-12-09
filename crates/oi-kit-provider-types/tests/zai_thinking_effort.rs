@@ -71,6 +71,7 @@ fn glm_5_2_honors_reasoning_disabled() {
     let payload = send(&config, &hello());
     assert_eq!(payload["thinking"], json!({"type": "disabled"}));
     assert!(payload.get("output_config").is_none());
+    assert!(payload.get("reasoning_effort").is_none());
 }
 
 #[test]

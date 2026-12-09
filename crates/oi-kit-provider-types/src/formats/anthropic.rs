@@ -884,17 +884,22 @@ pub fn thinking_budget_tokens(model_config: &ModelConfig) -> i32 {
 // Shared with the Bedrock formatter, which applies the same clamp.
 pub const MIN_ANSWER_TOKENS: i32 = 1024;
 
-/// Z.AI's Anthropic-compatible API — and gateways fronting it, such as EnMaaS —
-/// accepts a top-level `reasoning_effort` parameter for GLM models, while the
-/// Claude `thinking` budget is accepted but not honored. When the requested
-/// model resolves to a Z.AI-family canonical entry, map the configured thinking
-/// effort onto one of the model's declared effort levels. Real Anthropic models
-/// keep the Claude thinking-block behavior, and declared per-model request
-/// params are merged after this and take precedence.
+/// Anthropic-compatible gateways fronting Z.AI (such as EnMaaS) accept a
+/// top-level `reasoning_effort` parameter for GLM models, while the Claude
+/// `thinking` budget is accepted but not honored. Direct `"zai"` uses
+/// `zai_effort_to_send` (`output_config.effort`) instead. When the requested
+/// model resolves to a Z.AI-family canonical entry on a non-`"zai"` endpoint
+/// with reasoning enabled, map the configured thinking effort onto one of the
+/// model's declared effort levels. Real Anthropic models keep the Claude
+/// thinking-block behavior, and declared per-model request params are merged
+/// after this and take precedence.
 fn zai_reasoning_effort_for_model(
     provider_name: &str,
     model_config: &ModelConfig,
 ) -> Option<String> {
+    if provider_name == "zai" || model_config.reasoning == Some(false) {
+        return None;
+    }
     let effort = model_config.thinking_effort()?;
     let catalog = maybe_get_canonical_model(provider_name, &model_config.model_name)?;
     let org = catalog.id.split('/').next()?;
@@ -1655,7 +1660,7 @@ mod tests {
     #[test]
     fn zai_reasoning_effort_maps_to_declared_levels() {
         // GLM declares [low, high, max]: unsupported levels map to the closest
-        // supported one (medium up to high, off down to low).
+        // supported one (medium up to high, off down to low) on Anthropic gateways.
         let cases = [
             (ThinkingEffort::Medium, "high"),
             (ThinkingEffort::Off, "low"),
@@ -1668,7 +1673,7 @@ mod tests {
             let messages = vec![Message::user().with_text("hi")];
 
             let payload = create_request(
-                "zai",
+                "enmaas-anthropic",
                 &model,
                 "system",
                 &messages,
@@ -1693,6 +1698,54 @@ mod tests {
         let messages = vec![Message::user().with_text("hi")];
 
         let payload = create_request(
+            "enmaas-anthropic",
+            &model,
+            "system",
+            &messages,
+            &[],
+            AnthropicFormatOptions::default(),
+        )
+        .unwrap();
+
+        assert!(payload.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn zai_gateway_honors_reasoning_disabled() {
+        for model_name in ["glm-5.2", "rits/zai-org/glm-5-3"] {
+            let mut model = ModelConfig::new(model_name).with_thinking_effort(ThinkingEffort::High);
+            model.max_tokens = Some(64_000);
+            model.reasoning = Some(false);
+            let messages = vec![Message::user().with_text("hi")];
+
+            let payload = create_request(
+                "enmaas-anthropic",
+                &model,
+                "system",
+                &messages,
+                &[],
+                AnthropicFormatOptions::default(),
+            )
+            .unwrap();
+
+            assert!(
+                payload.get("reasoning_effort").is_none(),
+                "{model_name} must not emit reasoning_effort when reasoning=false"
+            );
+            assert!(
+                payload.get("thinking").is_none(),
+                "{model_name} must not emit thinking when reasoning=false"
+            );
+        }
+    }
+
+    #[test]
+    fn zai_direct_provider_uses_output_config_without_reasoning_effort() {
+        let mut model = ModelConfig::new("glm-5.3").with_thinking_effort(ThinkingEffort::High);
+        model.max_tokens = Some(64_000);
+        let messages = vec![Message::user().with_text("hi")];
+
+        let payload = create_request(
             "zai",
             &model,
             "system",
@@ -1703,6 +1756,7 @@ mod tests {
         .unwrap();
 
         assert!(payload.get("reasoning_effort").is_none());
+        assert_eq!(payload["output_config"], json!({"effort": "high"}));
     }
 
     #[test]
