@@ -413,6 +413,7 @@ use terminal::read_line;
 
 #[cfg(unix)]
 pub fn discard_pending_input() -> io::Result<()> {
+    let _stdin_yielded = crate::session::queue::StdinYield::acquire();
     if terminal::input_closed()? {
         return Ok(());
     }

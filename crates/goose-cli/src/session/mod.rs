@@ -3721,6 +3721,7 @@ mod tests {
             ("GOOSE_CONTEXT_LIMIT", None::<&str>),
             ("GOOSE_TOOLSHIM", None::<&str>),
             ("GOOSE_TOOLSHIM_OLLAMA_MODEL", None::<&str>),
+            ("GOOSE_THINKING_EFFORT", None::<&str>),
         ]);
 
         let current_model_config = oi_kit_providers::model::ModelConfig {

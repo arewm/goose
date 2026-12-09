@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +39,7 @@ const HOLD_WINDOW_MS: i32 = 3000;
 /// stdin; the type-ahead reader parks — restoring the terminal — until
 /// it is cleared, so the two never fight over keystrokes.
 static STDIN_YIELDED: AtomicBool = AtomicBool::new(false);
+static STDIN_YIELD_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 /// Set by the type-ahead reader once it has parked and fully restored
 /// the terminal, so a yielding prompt knows stdin is exclusively its
@@ -54,6 +55,7 @@ pub struct StdinYield;
 
 impl StdinYield {
     pub fn acquire() -> Self {
+        STDIN_YIELD_DEPTH.fetch_add(1, Ordering::AcqRel);
         STDIN_YIELDED.store(true, Ordering::Release);
         // Wait briefly for the reader to park and restore the terminal
         // before the prompt changes terminal modes itself. Skipped
@@ -72,7 +74,9 @@ impl StdinYield {
 
 impl Drop for StdinYield {
     fn drop(&mut self) {
-        STDIN_YIELDED.store(false, Ordering::Release);
+        if STDIN_YIELD_DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
+            STDIN_YIELDED.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1664,5 +1668,18 @@ mod tests {
         let state: QueueState = serde_json::from_str(legacy).unwrap();
         assert_eq!(state.messages.len(), 1);
         assert!(state.pending_draft.is_none());
+    }
+
+    #[test]
+    fn stdin_yield_nested_guards_keep_yield_until_outer_drops() {
+        let outer = StdinYield::acquire();
+        assert!(STDIN_YIELDED.load(Ordering::Acquire));
+        {
+            let _inner = StdinYield::acquire();
+            assert!(STDIN_YIELDED.load(Ordering::Acquire));
+        }
+        assert!(STDIN_YIELDED.load(Ordering::Acquire));
+        drop(outer);
+        assert!(!STDIN_YIELDED.load(Ordering::Acquire));
     }
 }
