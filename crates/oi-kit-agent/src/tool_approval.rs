@@ -19,6 +19,10 @@ use crate::tool_call_state::{add_error_response, pending_tool_requests, request_
 pub const APPROVAL_OPERATION: &str = "tool_approval";
 const SEEN: &str = "seen";
 
+/// Default denial for SDK-embedded approval checks. The goose CLI's session
+/// controller deliberately overrides this with its own denial response so
+/// agent-visible wording can distinguish approval denials from inspection
+/// blocks.
 pub const DEFAULT_DECLINED_MESSAGE: &str = "The user declined to run this tool.";
 
 #[derive(Debug)]
