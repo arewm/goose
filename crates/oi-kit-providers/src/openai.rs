@@ -334,8 +334,10 @@ impl OpenAiProvider {
             self.reasoning_format(),
         )?;
         payload["stream"] = serde_json::Value::Bool(self.supports_streaming);
-        if let Some(effort) = self.catalog_reasoning_effort(model_config) {
-            payload["reasoning"]["effort"] = json!(effort);
+        if payload["reasoning"].get("effort").is_none() {
+            if let Some(effort) = self.catalog_reasoning_effort(model_config) {
+                payload["reasoning"]["effort"] = json!(effort);
+            }
         }
         if self.catalog_rejects_temperature(model_config) {
             payload.as_object_mut().unwrap().remove("temperature");
@@ -621,6 +623,9 @@ impl OpenAiProvider {
 
     const PROVIDERS_WITH_THINKING_TOGGLE: &[&str] = &["custom_deepseek"];
 
+    /// Providers whose Responses endpoint accepts `reasoning.effort` for every
+    /// model it serves, including non-OpenAI models that
+    /// [`ModelConfig::openai_reasoning_for_model`] does not recognise.
     const PROVIDERS_NEEDING_RESPONSES_REASONING_EFFORT_MAPPING: &[&str] = &["perplexity"];
 
     pub fn maps_all_responses_thinking_efforts(provider_name: &str) -> bool {
@@ -654,12 +659,12 @@ impl OpenAiProvider {
         model_config: &ModelConfig,
     ) -> serde_json::Value {
         if let Some(obj) = payload.as_object_mut() {
-            if self.disables_thinking_with_toggle(model_config) {
+            let disables_thinking = self.disables_thinking_with_toggle(model_config);
+            if disables_thinking {
                 obj.remove("reasoning_effort");
                 obj.entry("thinking").or_insert(json!({"type": "disabled"}));
-            } else if let Some(effort) = self.catalog_reasoning_effort(model_config) {
-                obj.insert("reasoning_effort".to_string(), json!(effort));
             }
+
             if self.catalog_rejects_temperature(model_config) {
                 obj.remove("temperature");
             }
@@ -673,6 +678,32 @@ impl OpenAiProvider {
             if Self::PROVIDERS_NEEDING_MAX_TOKENS_REMAP.contains(&self.name.as_str()) {
                 if let Some(value) = obj.remove("max_completion_tokens") {
                     obj.entry("max_tokens").or_insert(value);
+                }
+            }
+
+            // Catalog-driven effort mapping: gateways republish models under
+            // their own names, so emission keys on the resolved catalog row,
+            // never on the hosting provider's name. Only fills gaps — the
+            // format layer (OpenAI family) and explicit request params keep
+            // precedence — and vendor quirks below may still strip it. Uses
+            // the same explicit-parameter detection as upstream (top-level
+            // and nested `reasoning.effort`, declared-model params included),
+            // so an explicit effort is never double-emitted. The gateway-
+            // aware mapping wins; upstream's provider-relative lookup is the
+            // fallback for direct providers (e.g. deepseek).
+            let explicitly_set = obj.get("reasoning_effort").is_some()
+                || obj
+                    .get("reasoning")
+                    .and_then(|reasoning| reasoning.get("effort"))
+                    .is_some()
+                || self.sets_reasoning_effort(model_config);
+            if !disables_thinking && !explicitly_set {
+                if let Some(level) =
+                    model_config.catalog_chat_reasoning_effort(self.catalog_provider_id())
+                {
+                    obj.insert("reasoning_effort".to_string(), json!(level));
+                } else if let Some(effort) = self.catalog_reasoning_effort(model_config) {
+                    obj.insert("reasoning_effort".to_string(), json!(effort));
                 }
             }
 
@@ -1458,6 +1489,132 @@ mod tests {
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("medium")));
         assert!(!obj.contains_key("max_completion_tokens"));
         assert_eq!(obj.get("max_tokens").unwrap(), &json!(16384));
+    }
+
+    #[test]
+    fn catalog_effort_mapping_is_gateway_name_independent() {
+        // Republished ids must not depend on the hosting provider's name:
+        // a gateway named anything resolves Muse Spark through the catalog.
+        let provider = make_provider("enmaas");
+        let payload = json!({
+            "model": "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+            "messages": []
+        });
+        let model_config = ModelConfig::new("rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4")
+            .with_thinking_effort(ThinkingEffort::High);
+
+        let result = provider.sanitize_request_for_compat(payload, &model_config);
+        let obj = result.as_object().unwrap();
+
+        assert_eq!(obj.get("reasoning_effort"), Some(&json!("high")));
+    }
+
+    #[test]
+    fn catalog_effort_mapping_maps_max_thinking_effort_to_xhigh() {
+        let provider = make_provider("meta");
+        let payload = json!({
+            "model": "muse-spark-1.1",
+            "messages": []
+        });
+        let model_config =
+            ModelConfig::new("muse-spark-1.1").with_thinking_effort(ThinkingEffort::Max);
+
+        let result = provider.sanitize_request_for_compat(payload, &model_config);
+        let obj = result.as_object().unwrap();
+
+        assert_eq!(obj.get("reasoning_effort"), Some(&json!("xhigh")));
+    }
+
+    #[test]
+    fn catalog_effort_mapping_clamps_off_thinking_effort_to_low() {
+        // Muse Spark always reasons and has no "disable reasoning" level,
+        // so an explicit `Off` must be clamped to the lightest supported
+        // level rather than omitted or sent as-is.
+        let provider = make_provider("meta");
+        let payload = json!({
+            "model": "muse-spark-1.1",
+            "messages": []
+        });
+        let model_config =
+            ModelConfig::new("muse-spark-1.1").with_thinking_effort(ThinkingEffort::Off);
+
+        let result = provider.sanitize_request_for_compat(payload, &model_config);
+        let obj = result.as_object().unwrap();
+
+        assert_eq!(obj.get("reasoning_effort"), Some(&json!("low")));
+    }
+
+    #[test]
+    fn catalog_effort_mapping_defers_to_nested_explicit_effort() {
+        // A nested `reasoning.effort` in the payload is an explicit value too;
+        // the catalog gap-fill must not add a conflicting top-level effort.
+        let provider = make_provider("enmaas");
+        let payload = json!({
+            "model": "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+            "messages": [],
+            "reasoning": {"effort": "high"}
+        });
+        let model_config = ModelConfig::new("rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4")
+            .with_thinking_effort(ThinkingEffort::Max);
+
+        let result = provider.sanitize_request_for_compat(payload, &model_config);
+        let obj = result.as_object().unwrap();
+
+        assert!(obj.get("reasoning_effort").is_none());
+        assert_eq!(obj["reasoning"]["effort"], json!("high"));
+    }
+
+    #[test]
+    fn catalog_effort_mapping_uses_catalog_identity_not_provider_name() {
+        // A provider whose catalog identity differs from its name must resolve
+        // effort mapping through the catalog identity.
+        let provider = make_provider("enmaas");
+        assert_eq!(provider.catalog_provider_id(), "enmaas");
+        let payload = json!({
+            "model": "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+            "messages": []
+        });
+        let model_config = ModelConfig::new("rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4")
+            .with_thinking_effort(ThinkingEffort::High);
+
+        let result = provider.sanitize_request_for_compat(payload, &model_config);
+        let obj = result.as_object().unwrap();
+
+        assert_eq!(obj.get("reasoning_effort"), Some(&json!("high")));
+    }
+
+    #[test]
+    fn catalog_effort_mapping_defers_to_explicit_request_values() {
+        // An explicit per-model request param or format-layer value wins
+        // over the catalog-driven fill, which only maps onto gaps.
+        let provider = make_provider("meta");
+        let payload = json!({
+            "model": "muse-spark-1.1",
+            "messages": [],
+            "reasoning_effort": "high"
+        });
+        let model_config =
+            ModelConfig::new("muse-spark-1.1").with_thinking_effort(ThinkingEffort::Off);
+
+        let result = provider.sanitize_request_for_compat(payload, &model_config);
+        let obj = result.as_object().unwrap();
+
+        assert_eq!(obj.get("reasoning_effort"), Some(&json!("high")));
+    }
+
+    #[test]
+    fn catalog_effort_mapping_omits_reasoning_effort_when_unset() {
+        let provider = make_provider("enmaas");
+        let payload = json!({
+            "model": "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+            "messages": []
+        });
+        let model_config = ModelConfig::new("rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4");
+
+        let result = provider.sanitize_request_for_compat(payload, &model_config);
+        let obj = result.as_object().unwrap();
+
+        assert!(!obj.contains_key("reasoning_effort"));
     }
 
     #[test]

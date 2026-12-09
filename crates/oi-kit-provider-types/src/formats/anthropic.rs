@@ -1,5 +1,5 @@
-use crate::canonical::maybe_get_canonical_model;
 use crate::canonical::ThinkingMode;
+use crate::canonical::{maybe_get_canonical_model, maybe_get_gateway_canonical_model};
 use crate::conversation::message::{Message, MessageContentBlock};
 use crate::conversation::token_usage::{CostSource, ProviderUsage, Usage};
 use crate::documents::{
@@ -167,7 +167,18 @@ pub fn thinking_block_is_stale(message: &Message, current_model: Option<&str>) -
 fn canonical_thinking_mode(provider_name: &str, model_name: &str) -> Option<ThinkingMode> {
     maybe_get_canonical_model(provider_name, model_name)
         .and_then(|model| model.thinking_mode())
+        .or_else(|| muse_spark_thinking_mode(provider_name, model_name))
         .or_else(|| provider_thinking_mode(provider_name, model_name))
+}
+
+/// Muse Spark always reasons adaptively, but its catalog rows do not declare
+/// `thinking_mode`; the family is stable across every republisher row, and
+/// gateway-republished ids bridge through the provider-agnostic catalog.
+fn muse_spark_thinking_mode(provider_name: &str, model_name: &str) -> Option<ThinkingMode> {
+    maybe_get_gateway_canonical_model(provider_name, model_name)
+        .and_then(|model| model.family)
+        .is_some_and(|family| family == "muse-spark")
+        .then_some(ThinkingMode::AlwaysOnAdaptive)
 }
 
 /// Models that always reason when the canonical entry has no thinking mode.
@@ -201,6 +212,7 @@ pub fn requires_explicit_thinking_disable(provider_name: &str, model_name: &str)
 
 fn canonical_reasoning(provider_name: &str, model_config: &ModelConfig) -> Option<bool> {
     maybe_get_canonical_model(provider_name, &model_config.model_name)
+        .or_else(|| maybe_get_gateway_canonical_model(provider_name, &model_config.model_name))
         .and_then(|model| model.reasoning)
 }
 
@@ -220,12 +232,19 @@ pub fn thinking_type_for_provider(provider_name: &str, model_config: &ModelConfi
         .reasoning
         .or_else(|| canonical_reasoning(provider_name, model_config));
 
-    if reasoning != Some(true) {
+    // An explicit disable always wins, but an always-on adaptive mode
+    // stands on its own below: gateway-republished ids can bridge the
+    // catalog mode without a provider-relative reasoning flag.
+    if reasoning == Some(false) {
         return ThinkingType::Disabled;
     }
 
     if mode == Some(ThinkingMode::AlwaysOnAdaptive) {
         return ThinkingType::Adaptive;
+    }
+
+    if reasoning != Some(true) {
+        return ThinkingType::Disabled;
     }
 
     let effort = model_config.thinking_effort();
@@ -842,8 +861,13 @@ pub fn thinking_effort(model_config: &ModelConfig) -> ThinkingEffort {
 
 fn adaptive_effort_wire(provider_name: &str, model_config: &ModelConfig) -> String {
     let effort = adaptive_output_effort(model_config);
-    // Meta Messages accepts low, medium, high, and xhigh. goose's max maps to xhigh.
-    if provider_name == "meta" && effort == ThinkingEffort::Max {
+    // Muse Spark accepts low..xhigh regardless of which gateway fronted it;
+    // goose's max maps to xhigh.
+    if effort == ThinkingEffort::Max
+        && (provider_name == "muse_code"
+            || provider_name == "meta"
+            || model_config.muse_spark_family(provider_name))
+    {
         return "xhigh".to_string();
     }
     effort.to_string()
@@ -886,13 +910,14 @@ pub const MIN_ANSWER_TOKENS: i32 = 1024;
 
 /// Anthropic-compatible gateways fronting Z.AI (such as EnMaaS) accept a
 /// top-level `reasoning_effort` parameter for GLM models, while the Claude
-/// `thinking` budget is accepted but not honored. Direct `"zai"` uses
-/// `zai_effort_to_send` (`output_config.effort`) instead. When the requested
-/// model resolves to a Z.AI-family canonical entry on a non-`"zai"` endpoint
-/// with reasoning enabled, map the configured thinking effort onto one of the
-/// model's declared effort levels. Real Anthropic models keep the Claude
-/// thinking-block behavior, and declared per-model request params are merged
-/// after this and take precedence.
+/// `thinking` budget is accepted but not honored. Direct `"zai"` requests and
+/// models with reasoning disabled are handled by `zai_effort_to_send` /
+/// `thinking_type_for_provider`; for everything else that resolves to a
+/// Z.AI-family canonical entry, map the configured effort onto the model's
+/// declared levels with the same `closest_thinking_effort` rule the direct
+/// provider uses. Real Anthropic models keep the Claude thinking-block
+/// behavior, and declared per-model request params are merged after this and
+/// take precedence.
 fn zai_reasoning_effort_for_model(
     provider_name: &str,
     model_config: &ModelConfig,
@@ -909,19 +934,8 @@ fn zai_reasoning_effort_for_model(
     ) {
         return None;
     }
-    let catalog_efforts = catalog.reasoning_efforts.as_deref()?;
-
-    let preferred: &[&str] = match effort {
-        ThinkingEffort::Off => &["none", "minimal", "low"],
-        ThinkingEffort::Low => &["low", "minimal", "medium", "high", "max", "xhigh"],
-        ThinkingEffort::Medium => &["medium", "high", "low", "max", "xhigh"],
-        ThinkingEffort::High => &["high", "medium", "max", "xhigh", "low"],
-        ThinkingEffort::Max => &["max", "xhigh", "high", "medium", "low"],
-    };
-    preferred
-        .iter()
-        .find(|level| catalog_efforts.iter().any(|value| value == **level))
-        .map(|level| (*level).to_string())
+    let level = model_config.closest_thinking_effort(provider_name, Some(effort))?;
+    (level != ThinkingEffort::Off).then(|| level.to_string())
 }
 
 fn apply_thinking_config(
@@ -1658,6 +1672,52 @@ mod tests {
     }
 
     #[test]
+    fn gateway_republished_muse_spark_emits_adaptive_thinking_and_effort() {
+        // Dynamically discovered republished ids carry no provider-relative
+        // catalog row, so no explicit reasoning flag: the family's
+        // always-on adaptive mode must carry the payload on its own. Max
+        // maps to muse's xhigh.
+        let mut model = ModelConfig::new("rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4");
+        model.max_tokens = Some(64_000);
+        model = model.with_thinking_effort(ThinkingEffort::Max);
+        let messages = vec![Message::user().with_text("hi")];
+
+        let payload = create_request(
+            "enmaas",
+            &model,
+            "system",
+            &messages,
+            &[],
+            AnthropicFormatOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(payload["thinking"]["type"], json!("adaptive"));
+        assert_eq!(payload["output_config"]["effort"], json!("xhigh"));
+    }
+
+    #[test]
+    fn gateway_republished_muse_spark_respects_explicit_reasoning_disable() {
+        let mut model = ModelConfig::new("rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4");
+        model.max_tokens = Some(64_000);
+        model.reasoning = Some(false);
+        let messages = vec![Message::user().with_text("hi")];
+
+        let payload = create_request(
+            "enmaas",
+            &model,
+            "system",
+            &messages,
+            &[],
+            AnthropicFormatOptions::default(),
+        )
+        .unwrap();
+
+        assert!(payload.get("thinking").is_none());
+        assert!(payload.get("output_config").is_none());
+    }
+
+    #[test]
     fn zai_reasoning_effort_maps_to_declared_levels() {
         // GLM declares [low, high, max]: unsupported levels map to the closest
         // supported one (medium up to high, off down to low) on Anthropic gateways.
@@ -1711,8 +1771,47 @@ mod tests {
     }
 
     #[test]
+    fn zai_gateway_toggle_model_maps_low_and_off_like_direct_zai() {
+        // glm-5.2 can be turned off (reasoning_toggle) and declares only
+        // [high, max], so Low maps up to high and Off emits no
+        // reasoning_effort, matching the direct-zai behavior.
+        let cases = [
+            (ThinkingEffort::Low, Some("high")),
+            (ThinkingEffort::Off, None),
+        ];
+        for (effort, expected) in cases {
+            let mut model = ModelConfig::new("glm-5.2").with_thinking_effort(effort);
+            model.max_tokens = Some(64_000);
+            let messages = vec![Message::user().with_text("hi")];
+
+            let payload = create_request(
+                "enmaas-anthropic",
+                &model,
+                "system",
+                &messages,
+                &[],
+                AnthropicFormatOptions::default(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                payload.get("reasoning_effort").and_then(|v| v.as_str()),
+                expected,
+                "effort {effort:?} must map through closest_thinking_effort"
+            );
+        }
+    }
+
+    #[test]
     fn zai_gateway_honors_reasoning_disabled() {
-        for model_name in ["glm-5.2", "rits/zai-org/glm-5-3"] {
+        // glm-5.2 can be turned off (reasoning_toggle), so the gateway mirrors
+        // direct zai and disables thinking explicitly; glm-5-3 variants cannot
+        // be disabled and stay silent instead.
+        let cases: [(&str, Option<Value>); 2] = [
+            ("glm-5.2", Some(json!({"type": "disabled"}))),
+            ("rits/zai-org/glm-5-3", None),
+        ];
+        for (model_name, thinking) in cases {
             let mut model = ModelConfig::new(model_name).with_thinking_effort(ThinkingEffort::High);
             model.max_tokens = Some(64_000);
             model.reasoning = Some(false);
@@ -1732,10 +1831,7 @@ mod tests {
                 payload.get("reasoning_effort").is_none(),
                 "{model_name} must not emit reasoning_effort when reasoning=false"
             );
-            assert!(
-                payload.get("thinking").is_none(),
-                "{model_name} must not emit thinking when reasoning=false"
-            );
+            assert_eq!(payload.get("thinking"), thinking.as_ref(), "{model_name}");
         }
     }
 

@@ -457,10 +457,8 @@ impl ModelConfig {
     }
 
     pub fn thinking_effort_levels(&self, provider_name: &str) -> Option<Vec<ThinkingEffort>> {
-        if provider_name == "zai" {
-            if let Some(levels) = self.zai_catalog_effort_levels() {
-                return Some(levels);
-            }
+        if let Some(levels) = self.zai_catalog_effort_levels(provider_name) {
+            return Some(levels);
         }
         if self.is_glm_5_3_reasoning_model() || self.is_kimi_k3_reasoning_model() {
             return Some(vec![
@@ -469,11 +467,69 @@ impl ModelConfig {
                 ThinkingEffort::Max,
             ]);
         }
+        self.family_effort_levels(provider_name)
+    }
+
+    /// Effort levels a model family supports, independent of the gateway name
+    /// a model was republished under or which vendor row won resolution:
+    /// rows of one family disagree on whether they declare their levels at
+    /// all, so the family is the capability boundary.
+    fn family_effort_levels(&self, provider_name: &str) -> Option<Vec<ThinkingEffort>> {
+        if self.muse_spark_family(provider_name) {
+            // Muse Spark always reasons; low..xhigh are Meta's levels
+            // ("xhigh" is goose's Max).
+            return Some(vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::Max,
+            ]);
+        }
         None
     }
 
-    fn zai_catalog_effort_levels(&self) -> Option<Vec<ThinkingEffort>> {
-        let model = crate::canonical::maybe_get_canonical_model("zai", &self.model_name)?;
+    /// Whether the model resolves to the Muse Spark family, which shares
+    /// capabilities across every republisher row. Meta's own Messages hosts
+    /// publish the family under bare names; gateways republish under
+    /// prefixes and serving tags the catalog bridge strips.
+    pub(crate) fn muse_spark_family(&self, provider_name: &str) -> bool {
+        (matches!(provider_name, "meta" | "muse_code")
+            && self.model_name.to_ascii_lowercase().contains("muse-spark"))
+            || crate::canonical::maybe_get_gateway_canonical_model(provider_name, &self.model_name)
+                .and_then(|canonical| canonical.family)
+                .is_some_and(|family| family == "muse-spark")
+    }
+
+    /// Chat-completions `reasoning_effort` for a model the format layer does
+    /// not already recognize (non-OpenAI families behind OpenAI-compatible
+    /// gateways): the configured thinking effort mapped onto the declared
+    /// levels. Only fires when an effort is configured; explicit request
+    /// params take precedence at the call site.
+    pub fn catalog_chat_reasoning_effort(&self, provider_name: &str) -> Option<String> {
+        if self.reasoning == Some(false) {
+            return None;
+        }
+        let effort = self.thinking_effort()?;
+        let level = self.closest_thinking_effort(provider_name, Some(effort))?;
+        if level == ThinkingEffort::Off {
+            return None;
+        }
+        if level == ThinkingEffort::Max && self.muse_spark_family(provider_name) {
+            // Meta's wire name for the top level is xhigh, goose's max.
+            return Some("xhigh".to_string());
+        }
+        Some(level.to_string())
+    }
+
+    fn zai_catalog_effort_levels(&self, provider_name: &str) -> Option<Vec<ThinkingEffort>> {
+        let model = crate::canonical::maybe_get_canonical_model(provider_name, &self.model_name)?;
+        let org = model.id.split('/').next()?;
+        if !matches!(
+            org,
+            "zai" | "zhipuai" | "zai-coding-plan" | "zhipuai-coding-plan"
+        ) {
+            return None;
+        }
         let mut levels: Vec<ThinkingEffort> = model
             .reasoning_efforts?
             .iter()
