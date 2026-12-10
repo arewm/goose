@@ -676,6 +676,31 @@ goose local-models delete user/repo:Q4_K_M
 
 ---
 
+#### models
+Inspect provider model catalogs.
+
+**Commands:**
+- **`list`**: List models served by the configured provider and other enabled providers
+  - **`--provider <NAME>`**: Only list this provider
+  - **`--format <text|json>`**: Output format. Defaults to `text`
+- **`resolve <NAME>`**: Resolve a model name to its canonical provider and model id
+  - **`--provider <NAME>`**: Only resolve against this provider
+  - **`--format <text|json>`**: Output format. Defaults to `text`
+
+**Usage:**
+```bash
+# List models across the configured provider set
+goose models list
+
+# List models for one provider as JSON
+goose models list --provider enmaas --format json
+
+# Resolve a name to its canonical provider and model
+goose models resolve glm-5-3
+```
+
+---
+
 #### schedule
 Automate recipes by running them on a [schedule](/docs/guides/recipes/session-recipes.md#schedule-recipe).
 
@@ -848,6 +873,7 @@ Once you're in an interactive session (via `goose session` or `goose run --inter
 - **`/extension <command>`** - Add a stdio extension (format: ENV1=val1 command args...)
 - **`/mode <name>`** - Set the goose mode to use ('auto', 'approve', 'chat', 'smart_approve')
 - **`/model [name]`** - Show the current model, or switch models for this session while keeping the same provider
+- **`/model --effort <level>`** - Change the thinking effort mid-session (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
 - **`/model --provider <name> [model]`** - Switch to a different provider, optionally specifying a model
 - **`/prompt <n> [--info] [key=value...]`** - Get prompt info or execute a prompt
 - **`/prompts [--extension <name>]`** - List all available prompts, optionally filtered by extension

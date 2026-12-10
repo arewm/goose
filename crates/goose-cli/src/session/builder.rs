@@ -181,6 +181,10 @@ pub struct SessionBuilderConfig {
     pub provider: Option<String>,
     /// Model override from CLI arguments
     pub model: Option<String>,
+    /// Whether the model came from the explicit --model flag (vs env/config/recipe/session)
+    pub model_explicit: bool,
+    /// Accept the model verbatim without catalog validation
+    pub model_exact: bool,
     /// Enable debug printing
     pub debug: bool,
     /// Maximum number of consecutive identical tool calls allowed
@@ -218,6 +222,8 @@ impl Default for SessionBuilderConfig {
             additional_system_prompt: None,
             provider: None,
             model: None,
+            model_explicit: false,
+            model_exact: false,
             debug: false,
             max_tool_repetitions: None,
             max_turns: None,
@@ -299,7 +305,7 @@ async fn resolve_provider_and_model(
         .and_then(|r| r.settings.as_ref());
     let configured_provider = config.get_goose_provider().ok();
 
-    let provider_name = session_config
+    let mut provider_name = session_config
         .provider
         .clone()
         .or_else(|| saved_provider.clone())
@@ -364,7 +370,7 @@ async fn resolve_provider_and_model(
         None
     };
 
-    let model_name = session_config
+    let mut model_name = session_config
         .model
         .clone()
         .or_else(|| {
@@ -404,6 +410,73 @@ async fn resolve_provider_and_model(
             output::render_error("No model configured. Run 'goose configure' first.");
             process::exit(1);
         });
+
+    // Validate only the explicit --model flag against provider catalogs;
+    // env/config/recipe/session-derived models are accepted as configured.
+    if session_config.model_explicit && !session_config.model_exact {
+        use crate::model_requests::{fetch_provider_catalog_with_timeout, ModelRequestResolution};
+
+        // ModelConfig convention: a trailing -none|-low|-medium|-high|-xhigh
+        // is an effort suffix normalize_effort_suffix strips later; catalog
+        // ids never carry it, so validate the base and re-attach it.
+        const EFFORT_SUFFIXES: [&str; 5] = ["none", "low", "medium", "high", "xhigh"];
+        let effort_suffix = model_name
+            .rsplit_once('-')
+            .filter(|(base, effort)| !base.is_empty() && EFFORT_SUFFIXES.contains(effort));
+        let validation_target = effort_suffix
+            .map(|(base, _)| base.to_string())
+            .unwrap_or_else(|| model_name.clone());
+        let effort_suffix = effort_suffix.map(|(_, effort)| effort.to_string());
+        let requested_for_error = model_name.clone();
+        let pre_validation_provider = provider_name.clone();
+
+        match crate::model_requests::resolve_model_request(
+            &validation_target,
+            &provider_name,
+            session_config.provider.is_some(),
+            |name: String| async move { fetch_provider_catalog_with_timeout(&name).await },
+        )
+        .await
+        {
+            ModelRequestResolution::Resolved { provider, model } => {
+                if provider != pre_validation_provider {
+                    eprintln!(
+                        "note: '{requested_for_error}' resolved to '{model}' on provider '{provider}'"
+                    );
+                }
+                provider_name = provider;
+                model_name = match &effort_suffix {
+                    Some(effort) => format!("{model}-{effort}"),
+                    None => model,
+                };
+            }
+            ModelRequestResolution::CatalogUnavailable => {}
+            ModelRequestResolution::NotFound { suggestions } => {
+                let suggestions = if suggestions.is_empty() {
+                    "No similar models found.".to_string()
+                } else {
+                    format!("Closest available models: {}.", suggestions.join(", "))
+                };
+                // exit 2 matches clap's usage-error convention; config failures keep exit(1)
+                output::render_error(&format!(
+                    "No configured provider serves a model matching '{requested_for_error}'. {suggestions}"
+                ));
+                process::exit(2);
+            }
+            ModelRequestResolution::Ambiguous { candidates } => {
+                let mut listing = format!("Multiple models match '{requested_for_error}':\n");
+                for (provider, model) in candidates {
+                    listing.push_str(&format!("  {model} ({provider})\n"));
+                }
+                output::render_error(listing.trim_end());
+                process::exit(2);
+            }
+        }
+    }
+
+    // The provider may have been adopted from another provider by catalog
+    // resolution; re-derive against the saved provider.
+    let saved_provider_matches = saved_provider.as_deref() == Some(provider_name.as_str());
 
     let mut model_config = if session_config.resume
         && saved_provider_matches
@@ -1141,6 +1214,8 @@ mod tests {
             additional_system_prompt: Some("Test prompt".to_string()),
             provider: None,
             model: None,
+            model_explicit: false,
+            model_exact: false,
             debug: true,
             max_tool_repetitions: Some(5),
             max_turns: None,

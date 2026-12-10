@@ -12,6 +12,7 @@ mod task_execution_display;
 mod thinking;
 mod tty;
 
+use crate::model_requests::{resolve_model_request, ModelRequestResolution};
 use crate::session::program_status::{BlockedKind, ProgramStatus};
 use crate::session::task_execution_display::{
     format_task_execution_notification, TASK_EXECUTION_NOTIFICATION_TYPE,
@@ -1234,9 +1235,15 @@ impl CliSession {
         let mut target_provider_name = target_provider_name.to_string();
         let target_model_name = match options.model.as_deref().map(str::trim) {
             Some(m) if !m.is_empty() => {
-                match self
-                    .resolve_requested_model(m, &target_provider_name, requested_provider.is_some())
-                    .await?
+                match resolve_model_request(
+                    m,
+                    &target_provider_name,
+                    requested_provider.is_some(),
+                    |name: String| async move {
+                        crate::model_requests::fetch_provider_catalog_with_timeout(&name).await
+                    },
+                )
+                .await
                 {
                     ModelRequestResolution::Resolved { provider, model } => {
                         target_provider_name = provider;
@@ -2366,123 +2373,6 @@ impl CliSession {
         }
     }
 
-    /// Resolve a `/model <name>` request against provider catalogs.
-    ///
-    /// When `provider_explicit` is set, only that provider's catalog is
-    /// searched. Otherwise the target provider is searched first, and, if it
-    /// serves no match, every other configured provider is swept so a family
-    /// name available elsewhere (e.g. `sol` on an OpenAI-compatible provider
-    /// while the session runs an Anthropic-compatible one) can still resolve,
-    /// switching providers as part of the resolution.
-    async fn resolve_requested_model(
-        &self,
-        requested: &str,
-        target_provider_name: &str,
-        provider_explicit: bool,
-    ) -> Result<ModelRequestResolution> {
-        let target_catalog = fetch_provider_catalog(target_provider_name).await;
-        if provider_explicit {
-            let catalog = match target_catalog {
-                Some(catalog) => catalog,
-                None => return Ok(ModelRequestResolution::CatalogUnavailable),
-            };
-            let matches = goose::providers::model_resolution::matching_models(requested, &catalog);
-            return Ok(match matches.len() {
-                0 => ModelRequestResolution::NotFound {
-                    suggestions: goose::providers::model_resolution::token_shared_suggestions(
-                        requested,
-                        &[(target_provider_name.to_string(), catalog)],
-                    ),
-                },
-                1 => ModelRequestResolution::Resolved {
-                    provider: target_provider_name.to_string(),
-                    model: matches.into_iter().next().expect("non-empty"),
-                },
-                _ => ModelRequestResolution::Ambiguous {
-                    candidates: matches
-                        .iter()
-                        .rev()
-                        .map(|model| (target_provider_name.to_string(), model.clone()))
-                        .collect(),
-                },
-            });
-        }
-
-        if let Some(catalog) = &target_catalog {
-            let mut matches =
-                goose::providers::model_resolution::matching_models(requested, catalog);
-            match matches.len() {
-                0 => {}
-                1 => {
-                    return Ok(ModelRequestResolution::Resolved {
-                        provider: target_provider_name.to_string(),
-                        model: matches.remove(0),
-                    })
-                }
-                _ => {
-                    let candidates = matches
-                        .iter()
-                        .rev()
-                        .map(|model| (target_provider_name.to_string(), model.clone()))
-                        .collect();
-                    return Ok(ModelRequestResolution::Ambiguous { candidates });
-                }
-            }
-        }
-
-        // The target provider serves no match; sweep the other configured
-        // providers so a family name served elsewhere can resolve.
-        let mut other_providers: Vec<(String, Vec<String>)> = Vec::new();
-        for (metadata, _) in goose::providers::providers().await {
-            if metadata.name == target_provider_name || metadata.name.ends_with("-acp") {
-                continue;
-            }
-            let configured = goose::providers::get_from_registry(&metadata.name)
-                .await
-                .map(|entry| entry.inventory_configured())
-                .unwrap_or(false)
-                && goose::config::get_provider_entry(Config::global(), &metadata.name)
-                    .map(|entry| entry.enabled)
-                    .unwrap_or(false);
-            if !configured {
-                continue;
-            }
-            if let Some(catalog) = fetch_provider_catalog(&metadata.name).await {
-                other_providers.push((metadata.name.clone(), catalog));
-            }
-        }
-
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        for (name, catalog) in &other_providers {
-            for model in goose::providers::model_resolution::matching_models(requested, catalog) {
-                candidates.push((name.clone(), model));
-            }
-        }
-        if !candidates.is_empty() {
-            // Best (most advanced) variant of each provider sorts last from
-            // matching_models; present providers in a stable order with the
-            // best candidate first overall.
-            candidates.sort();
-            candidates.dedup();
-            candidates.reverse();
-            if candidates.len() == 1 {
-                let (provider, model) = candidates.remove(0);
-                return Ok(ModelRequestResolution::Resolved { provider, model });
-            }
-            return Ok(ModelRequestResolution::Ambiguous { candidates });
-        }
-
-        let mut suggestion_catalogs = other_providers;
-        if let Some(catalog) = target_catalog {
-            suggestion_catalogs.push((target_provider_name.to_string(), catalog.clone()));
-        }
-        let suggestions = goose::providers::model_resolution::token_shared_suggestions(
-            requested,
-            &suggestion_catalogs,
-        );
-        Ok(ModelRequestResolution::NotFound { suggestions })
-    }
-
     pub async fn get_total_token_usage(&self) -> Result<Option<i64>> {
         let metadata = self.get_session().await?;
         Ok(metadata.accumulated_usage.total_tokens)
@@ -2621,34 +2511,6 @@ pub(crate) async fn session_provider(
         .await?;
     session.provider_name = Some(provider_name.to_string());
     services.providers.provider_for(&session).await
-}
-
-/// Outcome of resolving a `/model <name>` request against provider catalogs.
-enum ModelRequestResolution {
-    /// A single catalog entry matched; switching proceeds with this
-    /// (provider, model) pair, which may differ from the session's current
-    /// provider when the model is served elsewhere.
-    Resolved { provider: String, model: String },
-    /// Multiple catalog entries matched; the caller presents the candidates
-    /// for the user to choose between.
-    Ambiguous { candidates: Vec<(String, String)> },
-    /// Nothing matched; the closest suggestions are included for the error.
-    NotFound { suggestions: Vec<String> },
-    /// The provider's catalog could not be fetched, so the request cannot be
-    /// validated; callers fall back to accepting the raw name.
-    CatalogUnavailable,
-}
-
-/// Fetch a provider's model catalog, returning `None` when the provider
-/// cannot be constructed or does not expose a usable catalog.
-async fn fetch_provider_catalog(provider_name: &str) -> Option<Vec<String>> {
-    let provider = goose::providers::create(provider_name, Vec::new())
-        .await
-        .ok()?;
-    match provider.fetch_supported_models().await {
-        Ok(models) if !models.is_empty() => Some(models),
-        _ => None,
-    }
 }
 
 async fn create_successor_session(

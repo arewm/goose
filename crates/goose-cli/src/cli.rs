@@ -369,9 +369,17 @@ pub struct ModelOptions {
         long = "model",
         value_name = "MODEL",
         help = "Specify the model to use (e.g., 'gpt-4o', 'claude-sonnet-4-20250514')",
-        long_help = "Override the GOOSE_MODEL environment variable for this run. The model must be supported by the specified provider."
+        long_help = "Override the GOOSE_MODEL environment variable for this run. The value is validated against the provider's model catalog; an unrecognized name is rejected with suggestions. Use --model-exact to accept the name verbatim without validation."
     )]
     pub model: Option<String>,
+
+    /// Accept the --model value verbatim, skipping catalog validation
+    #[arg(
+        long = "model-exact",
+        help = "Accept --model verbatim without validating against the provider catalog",
+        long_help = "Accept the --model value verbatim without checking it against the provider's catalog. Use this for static or private custom models that are absent from the listing, or in latency-sensitive pipelines where the extra catalog fetch is unacceptable."
+    )]
+    pub model_exact: bool,
 }
 
 /// Run execution behavior options
@@ -1207,6 +1215,13 @@ enum Command {
         command: TermCommand,
     },
 
+    /// Inspect provider model catalogs
+    #[command(about = "List and resolve models across configured providers")]
+    Models {
+        #[command(subcommand)]
+        command: crate::commands::models::ModelsCommand,
+    },
+
     /// Manage local inference models
     #[cfg(feature = "local-inference")]
     #[command(about = "Manage local inference models", visible_alias = "lm")]
@@ -1446,6 +1461,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Review { .. }) => "review",
         Some(Command::Skills { .. }) => "skills",
         Some(Command::Plugin { .. }) => "plugin",
+        Some(Command::Models { .. }) => "models",
         Some(Command::Term { .. }) => "term",
         #[cfg(feature = "local-inference")]
         Some(Command::LocalModels { .. }) => "local-models",
@@ -2175,6 +2191,8 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         recipe: None,
         additional_system_prompt: system,
         provider: model_opts.provider,
+        model_explicit: model_opts.model.is_some(),
+        model_exact: model_opts.model_exact,
         model: model_opts.model,
         debug: session_opts.debug,
         max_tool_repetitions: session_opts.max_tool_repetitions,
@@ -2403,6 +2421,8 @@ async fn handle_run_command(
         recipe: recipe.clone(),
         additional_system_prompt: input_config.additional_system_prompt,
         provider: model_opts.provider,
+        model_explicit: model_opts.model.is_some(),
+        model_exact: model_opts.model_exact,
         model: model_opts.model,
         debug: session_opts.debug,
         max_tool_repetitions: session_opts.max_tool_repetitions,
@@ -2943,6 +2963,8 @@ async fn handle_default_session() -> Result<()> {
         additional_system_prompt: None,
         provider: None,
         model: None,
+        model_explicit: false,
+        model_exact: false,
         debug: false,
         max_tool_repetitions: None,
         max_turns: None,
@@ -3089,6 +3111,9 @@ pub async fn cli() -> anyhow::Result<()> {
         Some(Command::Recipe { command }) => handle_recipe_subcommand(command),
         Some(Command::Skills { command }) => handle_skills_subcommand(command).await,
         Some(Command::Plugin { command }) => handle_plugin_subcommand(command).await,
+        Some(Command::Models { command }) => {
+            crate::commands::models::handle_models_command(command).await
+        }
         Some(Command::Term { command }) => handle_term_subcommand(command).await,
         #[cfg(feature = "local-inference")]
         Some(Command::LocalModels { command }) => handle_local_models_command(command).await,
