@@ -458,6 +458,10 @@ pub fn register_declarative_providers(
     let custom_providers = load_custom_providers(&dir)?;
     let fixed_providers = fixed_provider_configs()?;
 
+    // Evict only after everything parsed from disk, so a broken config
+    // cannot leave a live registry with zero custom providers.
+    registry.remove_custom_providers();
+
     // Resume aliases register after every real provider (custom entries are
     // evicted on refresh, so stale aliases never linger), and each alias
     // skips names some real provider already owns.
@@ -1621,5 +1625,89 @@ mod tests {
             ProviderType::Custom,
         );
         assert!(registry.entries.contains_key("plain-anthropic"));
+    }
+
+    fn subagent_probe_config(
+        name: &str,
+        engines: Option<Vec<ProviderEngine>>,
+    ) -> DeclarativeProviderConfig {
+        let mut config = gateway_config(name, false);
+        config.requires_auth = false;
+        config.engines = engines;
+        config.models = vec![ModelInfo {
+            name: "test/requested-model".to_string(),
+            auto_compact_token_limit: Some(800_000),
+            ..test_huggingface_config().models[0].clone()
+        }];
+        config
+    }
+
+    #[tokio::test]
+    async fn single_engine_custom_provider_resolves_by_name_for_subagents() {
+        let mut registry = crate::providers::provider_registry::ProviderRegistry::new(None);
+        register_declarative_provider(
+            &mut registry,
+            subagent_probe_config("subagent-single", None),
+            ProviderType::Custom,
+        );
+
+        let entry = registry
+            .entries
+            .get("subagent-single")
+            .expect("registered by name");
+        let provider = entry
+            .create(Vec::new())
+            .await
+            .expect("provider must construct by name");
+        assert_eq!(provider.get_name(), "subagent-single");
+
+        let model = oi_kit_providers::model::ModelConfig::new("test/requested-model");
+        let normalized = entry
+            .normalize_model_config(model)
+            .expect("declared model must flow through normalization");
+        assert_eq!(normalized.model_name, "test/requested-model");
+        assert_eq!(normalized.auto_compact_token_limit, Some(800_000));
+    }
+
+    #[tokio::test]
+    async fn multi_engine_gateway_resolves_by_name_for_subagents() {
+        let mut registry = crate::providers::provider_registry::ProviderRegistry::new(None);
+        let mut config =
+            subagent_probe_config("subagent-gateway", Some(vec![ProviderEngine::OpenAI]));
+        config.dynamic_models = Some(true);
+        config.also_registers_as = Some(vec![
+            "subagent-gateway-anthropic".to_string(),
+            "subagent-gateway-openai".to_string(),
+        ]);
+
+        let mut aliases = Vec::new();
+        collect_resume_aliases(&mut aliases, &config, ProviderType::Custom);
+        register_declarative_provider(&mut registry, config, ProviderType::Custom);
+        for (alias, config, provider_type) in aliases {
+            register_resume_alias(&mut registry, alias, config, provider_type);
+        }
+
+        for name in [
+            "subagent-gateway",
+            "subagent-gateway-anthropic",
+            "subagent-gateway-openai",
+        ] {
+            let entry = registry
+                .entries
+                .get(name)
+                .unwrap_or_else(|| panic!("'{name}' must resolve through the registry"));
+            let provider = entry
+                .create(Vec::new())
+                .await
+                .unwrap_or_else(|e| panic!("'{name}' must construct by name: {e:#}"));
+            assert_eq!(provider.get_name(), name);
+
+            let model = oi_kit_providers::model::ModelConfig::new("test/requested-model");
+            let normalized = entry
+                .normalize_model_config(model)
+                .unwrap_or_else(|e| panic!("'{name}' must normalize the requested model: {e:#}"));
+            assert_eq!(normalized.model_name, "test/requested-model");
+            assert_eq!(normalized.auto_compact_token_limit, Some(800_000));
+        }
     }
 }

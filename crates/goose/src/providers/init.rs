@@ -274,12 +274,8 @@ pub(crate) async fn catalog_ids_with_a_bundled_provider() -> std::collections::H
 
 pub async fn refresh_custom_providers() -> Result<()> {
     let registry = get_registry().await;
-    registry.write().unwrap().remove_custom_providers();
-
-    if let Err(e) = load_custom_providers_into_registry(&mut registry.write().unwrap()) {
-        tracing::warn!("Failed to refresh custom providers: {}", e);
-        return Err(e);
-    }
+    let mut guard = registry.write().unwrap();
+    crate::config::declarative_providers::register_declarative_providers(&mut guard)?;
 
     tracing::info!("Custom providers refreshed");
     Ok(())

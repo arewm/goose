@@ -959,14 +959,27 @@ impl SummonClient {
             .resolve_subagent_config(&params, &recipe, parent)
             .await
             .map_err(|e| format!("Failed to resolve subagent config: {e}"))?;
-        crate::providers::get_from_registry(&subagent_config.provider_name)
-            .await
-            .map_err(|_| {
-                format!(
-                    "Provider '{}' cannot be reconstructed for a subagent",
+        if let Err(first_err) =
+            crate::providers::get_from_registry(&subagent_config.provider_name).await
+        {
+            // A long-running process can hold a registry whose custom
+            // providers were dropped by an earlier failed refresh; rebuild
+            // from disk once before giving up, matching fresh boot resolution.
+            if let Err(refresh_err) = crate::providers::refresh_custom_providers().await {
+                warn!(
+                    "failed to refresh custom providers while resolving subagent provider '{}': {refresh_err}",
                     subagent_config.provider_name
-                )
-            })?;
+                );
+            }
+            crate::providers::get_from_registry(&subagent_config.provider_name)
+                .await
+                .map_err(|retry_err| {
+                    format!(
+                        "Provider '{}' cannot be reconstructed for a subagent: {retry_err:#} (initial lookup: {first_err:#})",
+                        subagent_config.provider_name
+                    )
+                })?;
+        }
 
         let max_turns = subagent_config.max_turns;
         let subagent_runtime = format!(
