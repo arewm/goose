@@ -37,6 +37,8 @@ impl Deref for CanonicalModelRegistryGuard {
 pub struct CanonicalModelRegistry {
     models: HashMap<(String, String), CanonicalModel>,
     agnostic_context_index: std::sync::OnceLock<HashMap<String, usize>>,
+    agnostic_output_index: std::sync::OnceLock<HashMap<String, usize>>,
+    agnostic_model_index: std::sync::OnceLock<HashMap<String, CanonicalModel>>,
 }
 
 impl Clone for CanonicalModelRegistry {
@@ -46,6 +48,8 @@ impl Clone for CanonicalModelRegistry {
         Self {
             models: self.models.clone(),
             agnostic_context_index: std::sync::OnceLock::new(),
+            agnostic_output_index: std::sync::OnceLock::new(),
+            agnostic_model_index: std::sync::OnceLock::new(),
         }
     }
 }
@@ -55,6 +59,8 @@ impl CanonicalModelRegistry {
         Self {
             models: HashMap::new(),
             agnostic_context_index: std::sync::OnceLock::new(),
+            agnostic_output_index: std::sync::OnceLock::new(),
+            agnostic_model_index: std::sync::OnceLock::new(),
         }
     }
 
@@ -69,6 +75,21 @@ impl CanonicalModelRegistry {
         let index = self
             .agnostic_context_index
             .get_or_init(|| self.build_agnostic_context_index());
+        agnostic_key_candidates(model)
+            .into_iter()
+            .filter(|candidate| agnostic_key_selectable(candidate))
+            .find_map(|candidate| index.get(&candidate).copied())
+    }
+
+    /// Output limit for a model id republished under a gateway path, matched
+    /// with the same normalization and smallest-published-limit rule as
+    /// [`Self::agnostic_context_limit`]. Rows whose published output is not
+    /// below their context window (models.dev uses output == context to mean
+    /// unbounded) are ignored, mirroring the provider-relative resolution.
+    pub fn agnostic_output_limit(&self, model: &str) -> Option<usize> {
+        let index = self
+            .agnostic_output_index
+            .get_or_init(|| self.build_agnostic_output_index());
         agnostic_key_candidates(model)
             .into_iter()
             .filter(|candidate| agnostic_key_selectable(candidate))
@@ -90,28 +111,13 @@ impl CanonicalModelRegistry {
     /// catalog-side consistency problem to fix upstream, never something
     /// resolution-side heuristics should paper over.
     pub fn agnostic_model(&self, model: &str) -> Option<CanonicalModel> {
-        let candidates: Vec<String> = agnostic_key_candidates(model)
+        let index = self
+            .agnostic_model_index
+            .get_or_init(|| self.build_agnostic_model_index());
+        agnostic_key_candidates(model)
             .into_iter()
             .filter(|candidate| agnostic_key_selectable(candidate))
-            .collect();
-        candidates.into_iter().find_map(|candidate| {
-            self.models
-                .iter()
-                .filter(|((_, _), canonical)| canonical.limit.context != 0)
-                .filter(|((_, key), _)| {
-                    agnostic_index_keys(key).into_iter().any(|normalized| {
-                        agnostic_key_selectable(&normalized) && normalized == candidate
-                    })
-                })
-                .map(|((_, _), canonical)| canonical)
-                .min_by(|a, b| {
-                    a.limit
-                        .context
-                        .cmp(&b.limit.context)
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-                .cloned()
-        })
+            .find_map(|candidate| index.get(&candidate).cloned())
     }
 
     fn build_agnostic_context_index(&self) -> HashMap<String, usize> {
@@ -129,6 +135,55 @@ impl CanonicalModelRegistry {
                     .entry(normalized)
                     .and_modify(|existing| *existing = (*existing).min(context))
                     .or_insert(context);
+            }
+        }
+        index
+    }
+
+    fn build_agnostic_model_index(&self) -> HashMap<String, CanonicalModel> {
+        let mut index: HashMap<String, CanonicalModel> = HashMap::new();
+        for ((_, key), canonical) in &self.models {
+            if canonical.limit.context == 0 {
+                continue;
+            }
+            for normalized in agnostic_index_keys(key) {
+                if !agnostic_key_selectable(&normalized) {
+                    continue;
+                }
+                index
+                    .entry(normalized)
+                    .and_modify(|existing| {
+                        if canonical.limit.context < existing.limit.context
+                            || (canonical.limit.context == existing.limit.context
+                                && canonical.id < existing.id)
+                        {
+                            *existing = canonical.clone();
+                        }
+                    })
+                    .or_insert_with(|| canonical.clone());
+            }
+        }
+        index
+    }
+
+    fn build_agnostic_output_index(&self) -> HashMap<String, usize> {
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for ((_, key), canonical) in &self.models {
+            let context = canonical.limit.context;
+            let Some(output) = canonical.limit.output else {
+                continue;
+            };
+            if context == 0 || output == 0 || output >= context || output > i32::MAX as usize {
+                continue;
+            }
+            for normalized in agnostic_index_keys(key) {
+                if !agnostic_key_selectable(&normalized) {
+                    continue;
+                }
+                index
+                    .entry(normalized)
+                    .and_modify(|existing| *existing = (*existing).min(output))
+                    .or_insert(output);
             }
         }
         index
@@ -185,6 +240,8 @@ impl CanonicalModelRegistry {
         self.models
             .insert((provider.to_string(), model.to_string()), canonical_model);
         self.agnostic_context_index = std::sync::OnceLock::new();
+        self.agnostic_output_index = std::sync::OnceLock::new();
+        self.agnostic_model_index = std::sync::OnceLock::new();
     }
 
     pub fn get(&self, provider: &str, model: &str) -> Option<&CanonicalModel> {
@@ -438,14 +495,27 @@ mod tests {
     }
 
     fn registry_with(entries: &[(&str, usize)]) -> CanonicalModelRegistry {
+        registry_with_output(
+            &entries
+                .iter()
+                .map(|(id, context)| (*id, *context, None))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn registry_with_output(entries: &[(&str, usize, Option<usize>)]) -> CanonicalModelRegistry {
         let models = entries
             .iter()
-            .map(|(id, context)| {
+            .map(|(id, context, output)| {
+                let mut limit = serde_json::json!({"context": context});
+                if let Some(output) = output {
+                    limit["output"] = serde_json::json!(output);
+                }
                 serde_json::json!({
                     "id": id,
                     "name": id.rsplit('/').next().unwrap_or(id),
                     "tool_call": true,
-                    "limit": {"context": context},
+                    "limit": limit,
                 })
                 .to_string()
             })
@@ -474,6 +544,44 @@ mod tests {
         );
         // Serving variant tags never widen the match.
         assert_eq!(registry.agnostic_context_limit("unknown-model"), None);
+    }
+
+    #[test]
+    fn agnostic_output_limit_bridges_gateway_paths_and_takes_the_smallest() {
+        let registry = registry_with_output(&[
+            (
+                "deepinfra/thinkingmachines/Inkling-2-Small",
+                1_048_576,
+                Some(131_072),
+            ),
+            (
+                "nebius/thinkingmachines/Inkling-2-Small",
+                1_048_576,
+                Some(1_048_576),
+            ),
+        ]);
+
+        assert_eq!(
+            registry.agnostic_output_limit("rits/thinkingmachines/Inkling-2-Small"),
+            Some(131_072)
+        );
+        assert_eq!(registry.agnostic_output_limit("unknown-model"), None);
+    }
+
+    #[test]
+    fn agnostic_output_limit_ignores_rows_with_unbounded_output() {
+        // models.dev uses output == context to mean unbounded; such rows must
+        // not widen the resolved cap.
+        let registry = registry_with_output(&[(
+            "thinkingmachines/thinkingmachines/Inkling-2-Small",
+            1_048_576,
+            Some(1_048_576),
+        )]);
+
+        assert_eq!(
+            registry.agnostic_output_limit("rits/thinkingmachines/Inkling-2-Small"),
+            None
+        );
     }
 
     #[test]

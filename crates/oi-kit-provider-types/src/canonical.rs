@@ -195,6 +195,15 @@ pub fn provider_agnostic_context_limit(model: &str) -> Option<usize> {
         .agnostic_context_limit(model)
 }
 
+/// Output limit for a gateway-republished model id, matched without
+/// provider context. Last-resort fallback for the output cap, mirroring
+/// [`provider_agnostic_context_limit`].
+pub fn provider_agnostic_output_limit(model: &str) -> Option<usize> {
+    CanonicalModelRegistry::bundled()
+        .ok()?
+        .agnostic_output_limit(model)
+}
+
 /// Canonical metadata for a gateway-republished model id: the same lookup as
 /// [`maybe_get_canonical_model`], but ids the provider-relative paths cannot
 /// bridge (serving prefixes, quantization tags, nested vendor paths) still

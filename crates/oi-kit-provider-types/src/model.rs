@@ -178,7 +178,8 @@ impl ModelConfig {
 
     pub fn with_canonical_limits(mut self, provider_name: &str) -> Self {
         let canonical = self.canonical_model(provider_name);
-        self.apply_canonical_model_info(canonical.as_ref());
+        let lookup = self.model_name.clone();
+        self.apply_canonical_model_info(canonical.as_ref(), &lookup);
         self
     }
 
@@ -193,14 +194,34 @@ impl ModelConfig {
         resolved_model: &str,
     ) -> Self {
         let canonical = crate::canonical::maybe_get_canonical_model(provider_name, resolved_model);
-        self.apply_canonical_model_info(canonical.as_ref());
+        self.apply_canonical_model_info(canonical.as_ref(), resolved_model);
         self
     }
 
-    fn apply_canonical_model_info(&mut self, canonical: Option<&crate::canonical::CanonicalModel>) {
+    fn apply_canonical_model_info(
+        &mut self,
+        canonical: Option<&crate::canonical::CanonicalModel>,
+        agnostic_lookup: &str,
+    ) {
+        // A matched row that publishes no output limit (e.g. OpenRouter
+        // variant rows, whose endpoint caps differ from the base model) is
+        // authoritative — don't speculate from sibling hosts. A missing row
+        // or an output == context "unbounded" marker gets the conservative
+        // agnostic bound instead of the 4_096 fallback. The agnostic query
+        // uses the model being described (the resolved hosted model for
+        // aliases), not the alias's configured name.
+        let agnostic_allowed = canonical.is_none_or(|c| c.limit.output.is_some());
+        let agnostic_limit = agnostic_allowed
+            .then(|| crate::canonical::provider_agnostic_output_limit(agnostic_lookup))
+            .flatten()
+            // Never infer a cap at or above the matched row's context window:
+            // models.dev treats output == context as unbounded, and a larger
+            // window is not a valid output cap either.
+            .filter(|output| canonical.is_none_or(|c| *output < c.limit.context));
+        let agnostic_output = agnostic_limit.and_then(|output| i32::try_from(output).ok());
         if let Some(canonical) = canonical {
             if self.max_tokens.is_none() {
-                self.max_tokens = canonical_output_limit(canonical);
+                self.max_tokens = canonical_output_limit(canonical).or(agnostic_output);
             }
             if self.reasoning.is_none() {
                 self.reasoning = canonical.reasoning;
@@ -213,6 +234,8 @@ impl ModelConfig {
                         .contains(&crate::canonical::Modality::Image),
                 )
             }
+        } else if self.max_tokens.is_none() {
+            self.max_tokens = agnostic_output;
         }
     }
 
@@ -627,8 +650,8 @@ fn canonical_output_limit(canonical: &crate::canonical::CanonicalModel) -> Optio
     canonical
         .limit
         .output
-        .filter(|&output| output < canonical.limit.context)
-        .map(|output| output as i32)
+        .filter(|&output| output > 0 && output < canonical.limit.context)
+        .and_then(|output| i32::try_from(output).ok())
 }
 
 #[cfg(test)]
@@ -1034,6 +1057,32 @@ mod tests {
         }
 
         #[test]
+        fn alias_falls_back_to_agnostic_output_limit_for_gateway_ids() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+            // The alias name is absent from the catalog; the resolved
+            // gateway-republished id only matches via the agnostic bridge.
+            let config = ModelConfig::new("inkling-alias")
+                .with_alias_canonical_limits("enmaas", "rits/thinkingmachines/Inkling-2-Small");
+            assert_eq!(config.max_tokens, Some(131_072));
+        }
+
+        #[test]
+        fn alias_agnostic_output_limit_respects_explicit_override() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+            let mut config = ModelConfig::new("inkling-alias");
+            config.max_tokens = Some(1_000);
+            let config = config
+                .with_alias_canonical_limits("enmaas", "rits/thinkingmachines/Inkling-2-Small");
+            assert_eq!(config.max_tokens, Some(1_000));
+        }
+
+        #[test]
         fn alias_limits_do_not_override_existing_values() {
             let _guard = env_lock::lock_env([
                 ("GOOSE_MAX_TOKENS", None::<&str>),
@@ -1045,6 +1094,17 @@ mod tests {
                 config.with_alias_canonical_limits("enmaas-anthropic", "rits/zai-org/glm-5-3");
 
             assert_eq!(config.max_tokens, Some(2_000));
+        }
+
+        #[test]
+        fn falls_back_to_agnostic_output_limit_for_gateway_ids() {
+            let _guard = env_lock::lock_env([
+                ("GOOSE_MAX_TOKENS", None::<&str>),
+                ("GOOSE_CONTEXT_LIMIT", None::<&str>),
+            ]);
+            let config = ModelConfig::new("rits/thinkingmachines/Inkling-2-Small")
+                .with_canonical_limits("enmaas");
+            assert_eq!(config.max_tokens, Some(131_072));
         }
 
         #[test]
@@ -1061,14 +1121,16 @@ mod tests {
         }
 
         #[test]
-        fn skips_canonical_output_limit_when_it_equals_context_limit() {
+        fn falls_back_to_agnostic_output_limit_when_row_is_unbounded() {
             let _guard = env_lock::lock_env([
                 ("GOOSE_MAX_TOKENS", None::<&str>),
                 ("GOOSE_CONTEXT_LIMIT", None::<&str>),
             ]);
+            // The nvidia row publishes output == context (meaning unbounded),
+            // so the provider-relative limit yields nothing; the agnostic
+            // bridge resolves the smallest published bound instead.
             let config = ModelConfig::new("moonshotai/kimi-k2.6").with_canonical_limits("nvidia");
-            assert_eq!(config.max_tokens, None);
-            assert_eq!(config.max_output_tokens(), 4_096);
+            assert_eq!(config.max_tokens, Some(16_384));
         }
 
         #[test]
