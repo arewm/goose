@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
 
-use crate::model_requests::{
+use goose::providers::model_requests::{
     fetch_provider_catalog_with_timeout, resolve_model_request, sweep_provider_names,
     ModelRequestResolution,
 };
@@ -155,7 +155,7 @@ async fn resolved_order(active: Option<&str>, explicit: Option<&str>) -> Vec<Str
     if let Some(active) = active {
         ordered.push(active.to_string());
     }
-    let mut others: Vec<String> = sweep_provider_names(active.unwrap_or(""))
+    let mut others: Vec<String> = sweep_provider_names(active.unwrap_or(""), false)
         .await
         .into_iter()
         .filter(|name| Some(name.as_str()) != active)
@@ -300,6 +300,7 @@ async fn handle_resolve(args: ModelsResolveArgs) -> Result<()> {
         &args.name,
         &target,
         args.provider.is_some(),
+        false,
         |name: String| async move { fetch_provider_catalog_with_timeout(&name).await },
     )
     .await;

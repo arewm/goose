@@ -65,8 +65,6 @@ pub struct DelegateParams {
     pub resume: Option<String>,
 }
 
-use crate::providers::model_resolution::model_tokens;
-
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
 
 struct SubagentConfig {
@@ -1609,28 +1607,9 @@ impl SummonClient {
             );
             return Some(persisted);
         }
-        let fetched = match providers::create(provider_name, Vec::new()).await {
-            Ok(provider) => match provider.fetch_supported_models().await {
-                Ok(models) if !models.is_empty() => Some(models),
-                Ok(_) => None,
-                Err(error) => {
-                    warn!(
-                        "Could not fetch model catalog for provider '{}' ({}); \
-                         skipping catalog-based model resolution",
-                        provider_name, error
-                    );
-                    None
-                }
-            },
-            Err(error) => {
-                warn!(
-                    "Could not construct provider '{}' for a catalog fetch ({}); \
-                     skipping catalog-based model resolution",
-                    provider_name, error
-                );
-                None
-            }
-        };
+        let fetched =
+            crate::providers::model_requests::fetch_provider_catalog_with_timeout(provider_name)
+                .await;
         if let Some(models) = &fetched {
             let service = crate::providers::inventory::ProviderInventoryService::new(
                 self.context.session_manager.storage().clone(),
@@ -1676,25 +1655,6 @@ impl SummonClient {
         crate::providers::model_resolution::best_catalog_match(requested, catalog)
     }
 
-    /// Names of providers that are configured and enabled.
-    async fn configured_provider_names(&self) -> Vec<String> {
-        let config = Config::global();
-        let mut names = Vec::new();
-        for (metadata, _) in providers::providers().await {
-            let configured = providers::get_from_registry(&metadata.name)
-                .await
-                .map(|entry| entry.inventory_configured())
-                .unwrap_or(false)
-                && crate::config::get_provider_entry(config, &metadata.name)
-                    .map(|entry| entry.enabled)
-                    .unwrap_or(true);
-            if configured {
-                names.push(metadata.name);
-            }
-        }
-        names
-    }
-
     /// Sweep every configured provider's catalog in parallel, in a single
     /// pass. Returns the best matching (provider, model) plus the closest
     /// suggestions by shared token for error messages when nothing matched.
@@ -1702,7 +1662,7 @@ impl SummonClient {
         &self,
         requested: &str,
     ) -> (Option<(String, String)>, Vec<String>) {
-        let names = self.configured_provider_names().await;
+        let names = crate::providers::model_requests::sweep_provider_names("", true).await;
         let catalogs = futures::future::join_all(
             names
                 .iter()
@@ -1711,8 +1671,7 @@ impl SummonClient {
         .await;
 
         let mut best: Option<(String, String)> = None;
-        let mut suggestions: Vec<String> = Vec::new();
-        let requested_tokens = model_tokens(requested);
+        let mut suggestion_catalogs: Vec<(String, Vec<String>)> = Vec::new();
         for (name, catalog) in catalogs {
             let Some(catalog) = catalog else {
                 continue;
@@ -1725,22 +1684,12 @@ impl SummonClient {
                     best = Some((name.clone(), model));
                 }
             }
-            for model in catalog {
-                let shares_token = model_tokens(&model).iter().any(|token| {
-                    requested_tokens.iter().any(|requested| {
-                        token == requested
-                            || (token.chars().all(|c| c.is_ascii_digit())
-                                && token.starts_with(requested.as_str()))
-                    })
-                });
-                if shares_token {
-                    suggestions.push(format!("{model} ({name})"));
-                }
-            }
+            suggestion_catalogs.push((name, catalog));
         }
-        suggestions.sort();
-        suggestions.dedup();
-        suggestions.truncate(8);
+        let suggestions = crate::providers::model_resolution::token_shared_suggestions(
+            requested,
+            &suggestion_catalogs,
+        );
         (best, suggestions)
     }
 

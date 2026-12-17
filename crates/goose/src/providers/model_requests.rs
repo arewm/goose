@@ -1,12 +1,13 @@
 //! Catalog-aware resolution of user-requested model names, shared by the
-//! in-session `/model` handler and launch-time `--model` validation.
+//! in-session `/model` handler, launch-time `--model` validation, and the
+//! summon delegate sweep.
 
-use goose::config::Config;
+use crate::config::Config;
 use std::future::Future;
 use std::time::Duration;
 
 /// Outcome of resolving a model request against provider catalogs.
-pub(crate) enum ModelRequestResolution {
+pub enum ModelRequestResolution {
     /// A single catalog entry matched; callers proceed with this
     /// (provider, model) pair, which may differ from the session's current
     /// provider when the model is served elsewhere.
@@ -25,41 +26,67 @@ pub(crate) enum ModelRequestResolution {
 /// cannot be constructed, does not answer in time, or exposes no usable
 /// catalog. Multi-engine gateways fan a listing out into per-dialect
 /// roundtrips, so the fetch is always timeout-gated.
-pub(crate) async fn fetch_provider_catalog_with_timeout(provider: &str) -> Option<Vec<String>> {
+pub async fn fetch_provider_catalog_with_timeout(provider: &str) -> Option<Vec<String>> {
     let fetch = async {
-        let provider = goose::providers::create(provider, Vec::new()).await.ok()?;
-        match provider.fetch_supported_models().await {
+        let instance = match crate::providers::create(provider, Vec::new()).await {
+            Ok(instance) => instance,
+            Err(error) => {
+                tracing::warn!(provider, %error, "could not construct provider for catalog fetch");
+                return None;
+            }
+        };
+        match instance.fetch_supported_models().await {
             Ok(models) if !models.is_empty() => Some(models),
-            _ => None,
+            Ok(_) => {
+                tracing::warn!(
+                    provider,
+                    "provider returned an empty model catalog; skipping"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(provider, %error, "could not fetch model catalog; skipping");
+                None
+            }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), fetch)
-        .await
-        .ok()
-        .flatten()
+    match tokio::time::timeout(Duration::from_secs(10), fetch).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(provider, "model catalog fetch timed out; skipping");
+            None
+        }
+    }
 }
 
 /// The enabled-config gate the cross-provider sweep applies: a provider is
 /// swept only when it is inventory-configured and enabled in user config.
-pub(crate) fn sweep_gate(inventory_configured: bool, enabled: Option<bool>) -> bool {
-    inventory_configured && enabled.unwrap_or(false)
+/// `default_when_unset` controls providers with no explicit config entry: the
+/// CLI passes `false` so sweeps stay opt-in, delegates pass `true` so models
+/// usable from any configured key resolve.
+pub fn sweep_gate(
+    inventory_configured: bool,
+    enabled: Option<bool>,
+    default_when_unset: bool,
+) -> bool {
+    inventory_configured && enabled.unwrap_or(default_when_unset)
 }
 
 /// Names of the other providers the resolver is willing to sweep, applying
 /// the same inventory-configured + enabled gate as before.
-pub(crate) async fn sweep_provider_names(target_provider: &str) -> Vec<String> {
+pub async fn sweep_provider_names(target_provider: &str, default_when_unset: bool) -> Vec<String> {
     let mut names = Vec::new();
-    for (metadata, _) in goose::providers::providers().await {
+    for (metadata, _) in crate::providers::providers().await {
         if metadata.name == target_provider || metadata.name.ends_with("-acp") {
             continue;
         }
-        let inventory_configured = goose::providers::get_from_registry(&metadata.name)
+        let inventory_configured = crate::providers::get_from_registry(&metadata.name)
             .await
             .map(|entry| entry.inventory_configured())
             .unwrap_or(false);
-        let enabled = goose::config::get_provider_entry(Config::global(), &metadata.name)
+        let enabled = crate::config::get_provider_entry(Config::global(), &metadata.name)
             .map(|entry| entry.enabled);
-        if sweep_gate(inventory_configured, enabled) {
+        if sweep_gate(inventory_configured, enabled, default_when_unset) {
             names.push(metadata.name.clone());
         }
     }
@@ -76,10 +103,14 @@ pub(crate) async fn sweep_provider_names(target_provider: &str) -> Vec<String> {
 /// as part of the resolution.
 ///
 /// `fetch` is injectable so tests can supply synthetic catalogs.
-pub(crate) async fn resolve_model_request<F, Fut>(
+/// `sweep_default_enabled` controls whether providers with no explicit config
+/// entry may be swept (delegates pass true; the CLI passes false so sweeps
+/// stay opt-in).
+pub async fn resolve_model_request<F, Fut>(
     requested: &str,
     target_provider: &str,
     provider_explicit: bool,
+    sweep_default_enabled: bool,
     fetch: F,
 ) -> ModelRequestResolution
 where
@@ -93,6 +124,7 @@ where
         provider_explicit,
         target_catalog,
         None,
+        sweep_default_enabled,
         fetch,
     )
     .await
@@ -100,7 +132,7 @@ where
 
 /// Hermetic variant of [`resolve_model_request`] with the sweep list injected.
 #[cfg(test)]
-pub(crate) async fn resolve_model_request_with_sweep<F, Fut>(
+pub async fn resolve_model_request_with_sweep<F, Fut>(
     requested: &str,
     target_provider: &str,
     provider_explicit: bool,
@@ -118,6 +150,7 @@ where
         provider_explicit,
         target_catalog,
         Some(sweep),
+        true,
         fetch,
     )
     .await
@@ -129,13 +162,14 @@ async fn resolve_request<F, Fut>(
     provider_explicit: bool,
     target_catalog: Option<Vec<String>>,
     sweep: Option<Vec<String>>,
+    sweep_default_enabled: bool,
     fetch: F,
 ) -> ModelRequestResolution
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Option<Vec<String>>>,
 {
-    use goose::providers::model_resolution::{matching_models, token_shared_suggestions};
+    use crate::providers::model_resolution::{matching_models, token_shared_suggestions};
 
     if provider_explicit {
         let catalog = match target_catalog {
@@ -190,15 +224,12 @@ where
     // concurrently under one shared budget.
     let sweep = match sweep {
         Some(sweep) => sweep,
-        None => sweep_provider_names(target_provider).await,
+        None => sweep_provider_names(target_provider, sweep_default_enabled).await,
     };
     let fetches = sweep.iter().map(|name| fetch(name.clone()));
-    let budget =
-        tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(fetches)).await;
-    let mut catalogs = match budget {
-        Ok(catalogs) => catalogs.into_iter(),
-        Err(_) => vec![None; sweep.len()].into_iter(),
-    };
+    // Each fetch bounds itself (see fetch_provider_catalog_with_timeout); a
+    // slow provider must not erase what its siblings already returned.
+    let mut catalogs = futures::future::join_all(fetches).await.into_iter();
     let mut other_providers: Vec<(String, Vec<String>)> = Vec::new();
     for name in sweep {
         if let Some(Some(catalog)) = catalogs.next() {
@@ -262,7 +293,7 @@ mod tests {
     #[tokio::test]
     async fn resolves_single_match_on_target_provider() {
         let fetch = synthetic_fetch(catalogs(&[("enmaas", &["rits/zai-org/glm-5-3"])]));
-        match resolve_model_request("glm-5-3", "enmaas", true, fetch).await {
+        match resolve_model_request("glm-5-3", "enmaas", true, true, fetch).await {
             ModelRequestResolution::Resolved { provider, model } => {
                 assert_eq!(provider, "enmaas");
                 assert_eq!(model, "rits/zai-org/glm-5-3");
@@ -277,7 +308,7 @@ mod tests {
             "enmaas",
             &["rits/zai-org/glm-5-2", "rits/zai-org/glm-5-3"],
         )]));
-        match resolve_model_request("glm", "enmaas", true, fetch).await {
+        match resolve_model_request("glm", "enmaas", true, true, fetch).await {
             ModelRequestResolution::Ambiguous { candidates } => {
                 assert_eq!(candidates.len(), 2);
                 assert!(candidates.iter().all(|(provider, _)| provider == "enmaas"));
@@ -289,7 +320,7 @@ mod tests {
     #[tokio::test]
     async fn not_found_includes_suggestions() {
         let fetch = synthetic_fetch(catalogs(&[("enmaas", &["rits/zai-org/glm-5-3"])]));
-        match resolve_model_request("glm-5-4", "enmaas", true, fetch).await {
+        match resolve_model_request("glm-5-4", "enmaas", true, true, fetch).await {
             ModelRequestResolution::NotFound { suggestions } => {
                 assert!(
                     suggestions
@@ -305,7 +336,7 @@ mod tests {
     #[tokio::test]
     async fn catalog_unavailable_when_explicit_provider_has_no_catalog() {
         let fetch = synthetic_fetch(HashMap::new());
-        match resolve_model_request("glm-5-3", "offline-provider", true, fetch).await {
+        match resolve_model_request("glm-5-3", "offline-provider", true, true, fetch).await {
             ModelRequestResolution::CatalogUnavailable => {}
             _ => panic!("expected CatalogUnavailable"),
         }
@@ -404,10 +435,11 @@ mod tests {
 
     #[test]
     fn sweep_gate_requires_inventory_and_enabled() {
-        assert!(sweep_gate(true, Some(true)));
-        assert!(!sweep_gate(false, Some(true)));
-        assert!(!sweep_gate(true, Some(false)));
-        assert!(!sweep_gate(true, None));
-        assert!(!sweep_gate(false, None));
+        assert!(sweep_gate(true, Some(true), false));
+        assert!(!sweep_gate(false, Some(true), false));
+        assert!(!sweep_gate(true, Some(false), false));
+        assert!(!sweep_gate(true, None, false));
+        assert!(!sweep_gate(false, None, false));
+        assert!(sweep_gate(true, None, true));
     }
 }

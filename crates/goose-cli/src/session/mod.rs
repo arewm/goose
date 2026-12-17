@@ -12,12 +12,12 @@ mod task_execution_display;
 mod thinking;
 mod tty;
 
-use crate::model_requests::{resolve_model_request, ModelRequestResolution};
 use crate::session::program_status::{BlockedKind, ProgramStatus};
 use crate::session::task_execution_display::{
     format_task_execution_notification, TASK_EXECUTION_NOTIFICATION_TYPE,
 };
 use goose::conversation::Conversation;
+use goose::providers::model_requests::{resolve_model_request, ModelRequestResolution};
 use std::io::Write;
 use std::str::FromStr;
 use tokio::signal::ctrl_c;
@@ -1239,8 +1239,10 @@ impl CliSession {
                     m,
                     &target_provider_name,
                     requested_provider.is_some(),
+                    false,
                     |name: String| async move {
-                        crate::model_requests::fetch_provider_catalog_with_timeout(&name).await
+                        goose::providers::model_requests::fetch_provider_catalog_with_timeout(&name)
+                            .await
                     },
                 )
                 .await

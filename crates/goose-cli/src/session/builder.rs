@@ -414,7 +414,9 @@ async fn resolve_provider_and_model(
     // Validate only the explicit --model flag against provider catalogs;
     // env/config/recipe/session-derived models are accepted as configured.
     if session_config.model_explicit && !session_config.model_exact {
-        use crate::model_requests::{fetch_provider_catalog_with_timeout, ModelRequestResolution};
+        use goose::providers::model_requests::{
+            fetch_provider_catalog_with_timeout, ModelRequestResolution,
+        };
 
         // ModelConfig convention: a trailing -none|-low|-medium|-high|-xhigh
         // is an effort suffix normalize_effort_suffix strips later; catalog
@@ -430,10 +432,11 @@ async fn resolve_provider_and_model(
         let requested_for_error = model_name.clone();
         let pre_validation_provider = provider_name.clone();
 
-        match crate::model_requests::resolve_model_request(
+        match goose::providers::model_requests::resolve_model_request(
             &validation_target,
             &provider_name,
             session_config.provider.is_some(),
+            false,
             |name: String| async move { fetch_provider_catalog_with_timeout(&name).await },
         )
         .await

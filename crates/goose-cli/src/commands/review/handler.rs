@@ -1173,6 +1173,10 @@ mod tests {
             let output = Command::new("git")
                 .args(args)
                 .current_dir(dir.path())
+                // Keep the test repo independent of the developer machine's
+                // global git config: global hooks can reject the commit.
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .output()
                 .unwrap();
             assert!(
