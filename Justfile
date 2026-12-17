@@ -42,26 +42,33 @@ release-intel:
     cargo build --release --target x86_64-apple-darwin
     @just copy-binary-intel
 
+# Ask cargo where the target directory actually is; it may be redirected
+# (e.g. via CARGO_TARGET_DIR or ~/.cargo/config.toml [build] target-dir).
+_target-dir:
+    @cargo metadata --no-deps --format-version 1 | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'
+
 copy-binary BUILD_MODE="release":
     @rm -f ./ui/desktop/src/bin/goosed
-    @if [ -f ./target/{{BUILD_MODE}}/goose ]; then \
-        echo "Copying goose CLI binary from target/{{BUILD_MODE}}..."; \
+    @target_dir="$(just _target-dir)"; \
+    if [ -f "$target_dir/{{BUILD_MODE}}/goose" ]; then \
+        echo "Copying goose CLI binary from $target_dir/{{BUILD_MODE}}..."; \
         rm -f ./ui/desktop/src/bin/goose; \
-        cp -p ./target/{{BUILD_MODE}}/goose ./ui/desktop/src/bin/; \
+        cp -p "$target_dir/{{BUILD_MODE}}/goose" ./ui/desktop/src/bin/; \
     else \
-        echo "goose CLI binary not found in target/{{BUILD_MODE}}"; \
+        echo "goose CLI binary not found in $target_dir/{{BUILD_MODE}}"; \
         exit 1; \
     fi
 
 # Copy binary command for Intel build
 copy-binary-intel:
     @rm -f ./ui/desktop/src/bin/goosed
-    @if [ -f ./target/x86_64-apple-darwin/release/goose ]; then \
-        echo "Copying Intel goose CLI binary to ui/desktop/src/bin..."; \
+    @target_dir="$(just _target-dir)"; \
+    if [ -f "$target_dir/x86_64-apple-darwin/release/goose" ]; then \
+        echo "Copying Intel goose CLI binary from $target_dir/x86_64-apple-darwin/release..."; \
         rm -f ./ui/desktop/src/bin/goose; \
-        cp -p ./target/x86_64-apple-darwin/release/goose ./ui/desktop/src/bin/; \
+        cp -p "$target_dir/x86_64-apple-darwin/release/goose" ./ui/desktop/src/bin/; \
     else \
-        echo "Intel goose CLI binary not found."; \
+        echo "Intel goose CLI binary not found in $target_dir/x86_64-apple-darwin/release."; \
         exit 1; \
     fi
 
@@ -73,13 +80,14 @@ copy-binary-windows:
 
 [windows]
 copy-binary-windows:
-    @powershell.exe -NoProfile -ExecutionPolicy Bypass -Command 'if (Test-Path ./target/x86_64-pc-windows-msvc/release/goose.exe) { \
-        Write-Host "Copying Windows binary to ui/desktop/src/bin..."; \
+    @powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$targetDir = (just _target-dir).Trim(); $src = Join-Path $targetDir "x86_64-pc-windows-msvc/release/goose.exe"; if (Test-Path $src) { \
+        Write-Host "Copying Windows binary from $src..."; \
         New-Item -ItemType Directory -Force "./ui/desktop/src/bin" | Out-Null; \
         Remove-Item -Path "./ui/desktop/src/bin/goosed.exe" -Force -ErrorAction SilentlyContinue; \
-        Copy-Item -Path "./target/x86_64-pc-windows-msvc/release/goose.exe" -Destination "./ui/desktop/src/bin/" -Force; \
+        Remove-Item -Path "./ui/desktop/src/bin/goose.exe" -Force -ErrorAction SilentlyContinue; \
+        Copy-Item -Path $src -Destination "./ui/desktop/src/bin/" -Force; \
     } else { \
-        Write-Host "Windows binary not found." -ForegroundColor Red; \
+        Write-Host "Windows binary not found in $targetDir." -ForegroundColor Red; \
         exit 1; \
     }'
 
